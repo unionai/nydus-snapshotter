@@ -143,8 +143,9 @@ func (f *unservedFixture) stored(t *testing.T) (daemonIDs, snapshotIDs []string)
 
 // A skipped daemon that died left a stale socket behind. Mounting its snapshot
 // again clears the socket, drops the stale instance and the daemon's record,
-// and mounts the snapshot with a new daemon. The test has no nydusd binary, so the mount gets as far as
-// creating the new daemon, its mountpoint and its config, and fails to start it.
+// and mounts the snapshot with a new daemon. The test has no nydusd binary, so
+// starting the new daemon fails: Mount returns that error and removes the new
+// daemon and instance, so a retry tries again instead of finding them cached.
 func TestMountReplacesRafsOfDeadSkippedDaemon(t *testing.T) {
 	f := newUnservedFixture(t, func(sock string) {
 		l, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
@@ -157,24 +158,18 @@ func TestMountReplacesRafsOfDeadSkippedDaemon(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(bootstrap), 0755))
 	require.NoError(t, writeFakeV5Bootstrap(bootstrap))
 
-	// Mount does not return the error from starting nydusd (that predates
-	// this test), so check the state it left instead of its result.
-	_ = f.mount()
+	for attempt := 1; attempt <= 2; attempt++ {
+		err := f.mount()
+		require.ErrorContains(t, err, "start daemon", "attempt %d", attempt)
+		require.NotContains(t, err.Error(), f.d.ID(), "attempt %d should start a new daemon", attempt)
 
-	require.NoFileExists(t, f.d.GetAPISock(), "the dead daemon's socket should be cleared")
-	require.DirExists(t, filepath.Join(config.GetSnapshotsRootDir(), unservedSnapshotID, "mnt"),
-		"the new daemon's mountpoint should be set up")
-
-	instance := racache.RafsGlobalCache.Get(unservedSnapshotID)
-	require.NotNil(t, instance)
-	require.NotEqual(t, f.d.ID(), instance.DaemonID, "the snapshot should be assigned to a new daemon")
-	newDaemon := f.m.GetByDaemonID(instance.DaemonID)
-	require.NotNil(t, newDaemon)
-	require.FileExists(t, newDaemon.ConfigFile(""), "the new daemon's config should be written")
-
-	daemonIDs, _ := f.stored(t)
-	require.Equal(t, []string{newDaemon.ID()}, daemonIDs,
-		"the dead daemon's record is replaced by the new one's")
+		require.NoFileExists(t, f.d.GetAPISock(), "the dead daemon's socket should be cleared")
+		require.Nil(t, racache.RafsGlobalCache.Get(unservedSnapshotID), "the failed instance should not be cached")
+		require.Empty(t, f.m.ListDaemons(), "the failed daemon should not be managed")
+		daemonIDs, snapshotIDs := f.stored(t)
+		require.Empty(t, daemonIDs, "neither the dead daemon's record nor the failed one's should remain")
+		require.Empty(t, snapshotIDs)
+	}
 }
 
 // A skipped daemon whose API socket still accepts connections keeps its
@@ -296,10 +291,10 @@ func TestMountDetachesDisconnectedMountOfDeadSkippedDaemon(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(bootstrap), 0755))
 	require.NoError(t, writeFakeV5Bootstrap(bootstrap))
 
-	_ = f.mount()
+	// Starting the new daemon fails without a nydusd binary.
+	require.ErrorContains(t, f.mount(), "start daemon")
 
 	require.Equal(t, []string{mountpoint}, detached)
-	instance := racache.RafsGlobalCache.Get(unservedSnapshotID)
-	require.NotNil(t, instance)
-	require.NotEqual(t, f.d.ID(), instance.DaemonID, "the snapshot should be assigned to a new daemon")
+	daemonIDs, _ := f.stored(t)
+	require.NotContains(t, daemonIDs, f.d.ID(), "the dead daemon's record should be deleted")
 }

@@ -593,7 +593,7 @@ func (fs *Filesystem) Mount(ctx context.Context, snapshotID string, labels map[s
 		}
 	}
 
-	return nil
+	return err
 }
 
 func (fs *Filesystem) getSnapshotMutex(snapshotID string) *sync.Mutex {
