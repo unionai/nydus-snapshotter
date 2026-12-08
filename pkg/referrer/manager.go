@@ -62,10 +62,11 @@ func (manager *Manager) CheckReferrer(ctx context.Context, ref string, manifestD
 		referrer := newReferrer(keyChain, manager.insecure)
 		metaLayer, err := referrer.checkReferrer(ctx, ref, manifestDigest)
 		if err != nil {
-			// Cache only a confirmed absence. Any other failure, such as an
-			// auth error, a rate limit or a cancelled request, is retried by
-			// the next check.
-			if errdefs.IsNotFound(err) {
+			// Cache only a completed lookup that found no nydus referrer. Any
+			// other failure, such as an auth error, a rate limit, a cancelled
+			// request or a listed referrer that could not be read, is retried
+			// by the next check.
+			if errors.Is(err, errNoNydusReferrer) {
 				manager.cacheSet(manifestDigest, noReferrers{})
 			}
 			return nil, errors.Wrap(err, "check referrer")

@@ -28,6 +28,12 @@ import (
 // Containerd restricts the max size of manifest index to 8M, follow it.
 const maxManifestIndexSize = 0x800000
 
+// errNoNydusReferrer marks a lookup that completed and found no nydus
+// referrer: the registry has no referrers for the manifest, lists none, or
+// lists one that is not a nydus image. Only this result may be cached. A
+// failure to read a listed referrer, even a 404, does not carry it.
+var errNoNydusReferrer = fmt.Errorf("no nydus referrer: %w", errdefs.ErrNotFound)
+
 type referrer struct {
 	remote *remote.Remote
 }
@@ -52,6 +58,9 @@ func (r *referrer) checkReferrer(ctx context.Context, ref string, manifestDigest
 		// Fetch image referrers from remote registry.
 		rc, _, err := fetcher.(remotes.ReferrersFetcher).FetchReferrers(ctx, manifestDigest)
 		if err != nil {
+			if errdefs.IsNotFound(err) {
+				return nil, fmt.Errorf("fetch referrers: %v: %w", err, errNoNydusReferrer)
+			}
 			return nil, errors.Wrap(err, "fetch referrers")
 		}
 		defer rc.Close()
@@ -66,7 +75,7 @@ func (r *referrer) checkReferrer(ctx context.Context, ref string, manifestDigest
 			return nil, errors.Wrap(err, "unmarshal referrers index")
 		}
 		if len(index.Manifests) == 0 {
-			return nil, fmt.Errorf("empty referrer list: %w", errdefs.ErrNotFound)
+			return nil, fmt.Errorf("empty referrer list: %w", errNoNydusReferrer)
 		}
 
 		// Prefer to fetch the last manifest and check if it is a nydus image.
@@ -86,11 +95,11 @@ func (r *referrer) checkReferrer(ctx context.Context, ref string, manifestDigest
 			return nil, errors.Wrap(err, "unmarshal manifest")
 		}
 		if len(manifest.Layers) < 1 {
-			return nil, fmt.Errorf("invalid manifest: %w", errdefs.ErrNotFound)
+			return nil, fmt.Errorf("invalid manifest: %w", errNoNydusReferrer)
 		}
 		metaLayer := manifest.Layers[len(manifest.Layers)-1]
 		if !label.IsNydusMetaLayer(metaLayer.Annotations) {
-			return nil, fmt.Errorf("invalid nydus manifest: %w", errdefs.ErrNotFound)
+			return nil, fmt.Errorf("invalid nydus manifest: %w", errNoNydusReferrer)
 		}
 
 		return &metaLayer, nil
