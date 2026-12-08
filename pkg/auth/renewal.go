@@ -38,11 +38,13 @@ func GetStoredCredential(ref string) *PassKeyChain {
 // provider list and caches them in the global store. Returns the keychain
 // on success or nil on failure. Emits renewal metrics.
 //
-// A miss only warrants a warning when a previously stored credential could
-// not be renewed: that entry is about to go stale. When the store never had
-// the ref — e.g. only non-renewable providers like the CRI keychain are
-// configured, where finding nothing is the expected outcome — the miss is
-// logged at debug level.
+// A miss only warrants a warning and a failure count when a previously stored
+// credential could not be renewed: that entry is about to go stale. When the
+// store never had the ref — e.g. only non-renewable providers like the CRI
+// keychain are configured, or the image is public — finding nothing is the
+// expected outcome, so the miss is logged at debug level and not counted. A
+// failure series is therefore only created for a ref in the store, and is
+// deleted with it when the entry is evicted.
 func RenewCredential(ref string) *PassKeyChain {
 	stored := GetStoredCredential(ref)
 	kc, err := fetchFromProviders(
@@ -60,10 +62,10 @@ func RenewCredential(ref string) *PassKeyChain {
 	}
 	if stored != nil {
 		logger.Warn("stored credential could not be renewed from any provider")
+		data.CredentialRenewals.WithLabelValues(ref, "failure").Inc()
 	} else {
 		logger.Debug("credential renewal returned no credentials from any provider")
 	}
-	data.CredentialRenewals.WithLabelValues(ref, "failure").Inc()
 	return nil
 }
 

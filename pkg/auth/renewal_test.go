@@ -14,10 +14,13 @@ import (
 	"time"
 
 	"github.com/containerd/log"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/containerd/nydus-snapshotter/pkg/metrics/data"
 )
 
 // --- test helpers ---
@@ -513,4 +516,90 @@ func TestGetRegistryKeyChainFromProviders(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- per-ref metrics ---
+
+// refSeries returns the credential metric series labeled with ref, as
+// "<metric>" or "<metric>/<result>".
+func refSeries(t *testing.T, ref string) []string {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(data.CredentialRenewals, data.CredentialStoreEntries)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+
+	var series []string
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["image_ref"] != ref {
+				continue
+			}
+			name := f.GetName()
+			if result, ok := labels["result"]; ok {
+				name += "/" + result
+			}
+			series = append(series, name)
+		}
+	}
+	return series
+}
+
+func TestRenewCredentialMetricSeries(t *testing.T) {
+	setup := func(t *testing.T, provider AuthProvider, interval time.Duration) {
+		oldRenewable := renewableProviders
+		oldStore := renewalStore
+		t.Cleanup(func() {
+			renewableProviders = oldRenewable
+			renewalStore = oldStore
+		})
+		renewableProviders = func() []AuthProvider { return []AuthProvider{provider} }
+		renewalStore = newCredentialStore(interval)
+	}
+
+	t.Run("miss for a ref never stored creates no series", func(t *testing.T) {
+		const ref = "registry.example.com/public/app:never-stored"
+		setup(t, &mockProvider{err: fmt.Errorf("no credentials for host")}, 5*time.Minute)
+
+		assert.Nil(t, RenewCredential(ref))
+		assert.Nil(t, RenewCredential(ref))
+		assert.Empty(t, refSeries(t, ref))
+	})
+
+	t.Run("miss for a stored ref is counted", func(t *testing.T) {
+		const ref = "registry.example.com/private/app:stored-miss"
+		setup(t, &mockProvider{err: fmt.Errorf("helper failed")}, 5*time.Minute)
+		renewalStore.Add(ref, &PassKeyChain{Username: "fake-user", Password: "fake-pass"})
+		t.Cleanup(func() { renewalStore.Remove(ref) })
+
+		assert.Nil(t, RenewCredential(ref))
+		assert.ElementsMatch(t, []string{
+			"snapshotter_credential_store_entries",
+			"snapshotter_credential_renewals_total/failure",
+		}, refSeries(t, ref))
+	})
+
+	t.Run("eviction deletes every series of the ref", func(t *testing.T) {
+		const ref = "registry.example.com/private/app:evicted"
+		provider := &trackingProvider{}
+		setup(t, provider, time.Millisecond)
+
+		require.NotNil(t, RenewCredential(ref))
+		provider.failNext.Store(true)
+		assert.Nil(t, RenewCredential(ref))
+		assert.ElementsMatch(t, []string{
+			"snapshotter_credential_store_entries",
+			"snapshotter_credential_renewals_total/success",
+			"snapshotter_credential_renewals_total/failure",
+		}, refSeries(t, ref))
+
+		time.Sleep(time.Millisecond)
+		EvictStaleCredentials(map[string]struct{}{})
+		assert.Nil(t, renewalStore.Get(ref))
+		assert.Empty(t, refSeries(t, ref))
+	})
 }
