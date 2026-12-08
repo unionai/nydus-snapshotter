@@ -1110,7 +1110,7 @@ func (fs *Filesystem) isUnservedRafs(rafs *racache.Rafs) bool {
 // managing it. If the daemon is gone, its mountpoint and socket are cleared as
 // on a daemon restart, a disconnected FUSE mount left at the instance's
 // mountpoint is detached, and the instance is dropped from the cache and the
-// store. The daemon's own record is kept.
+// store along with a dedicated daemon's record.
 //
 // A shared daemon's mountpoint and socket may already belong to the shared
 // daemon started in its place, so they are left alone.
@@ -1170,6 +1170,15 @@ func (fs *Filesystem) retireUnservedRafs(ctx context.Context, rafs *racache.Rafs
 		}
 	} else if !isFusedev {
 		if err := detachDisconnectedMount(rafs.GetMountpoint()); err != nil {
+			return errors.Wrapf(err, "snapshot %s", rafs.SnapshotID)
+		}
+	}
+
+	// The replacement reuses the dead daemon's mountpoint. A record left behind
+	// would be recovered as a dead daemon once its configuration loads again,
+	// and clearing its vestige would unmount the replacement.
+	if dedicated != nil {
+		if err := fsManager.DeleteDaemon(dedicated); err != nil {
 			return errors.Wrapf(err, "snapshot %s", rafs.SnapshotID)
 		}
 	}

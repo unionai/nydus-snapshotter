@@ -142,8 +142,8 @@ func (f *unservedFixture) stored(t *testing.T) (daemonIDs, snapshotIDs []string)
 }
 
 // A skipped daemon that died left a stale socket behind. Mounting its snapshot
-// again clears the socket, drops the stale instance and mounts the snapshot
-// with a new daemon. The test has no nydusd binary, so the mount gets as far as
+// again clears the socket, drops the stale instance and the daemon's record,
+// and mounts the snapshot with a new daemon. The test has no nydusd binary, so the mount gets as far as
 // creating the new daemon, its mountpoint and its config, and fails to start it.
 func TestMountReplacesRafsOfDeadSkippedDaemon(t *testing.T) {
 	f := newUnservedFixture(t, func(sock string) {
@@ -173,8 +173,8 @@ func TestMountReplacesRafsOfDeadSkippedDaemon(t *testing.T) {
 	require.FileExists(t, newDaemon.ConfigFile(""), "the new daemon's config should be written")
 
 	daemonIDs, _ := f.stored(t)
-	require.ElementsMatch(t, []string{f.d.ID(), newDaemon.ID()}, daemonIDs,
-		"the skipped daemon's record is kept beside the new one")
+	require.Equal(t, []string{newDaemon.ID()}, daemonIDs,
+		"the dead daemon's record is replaced by the new one's")
 }
 
 // A skipped daemon whose API socket still accepts connections keeps its
