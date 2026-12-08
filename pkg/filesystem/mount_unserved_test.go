@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	snpkg "github.com/containerd/containerd/v2/pkg/snapshotters"
@@ -251,11 +252,48 @@ func mountedAt(path string) bool {
 	return false
 }
 
-func TestFuseMountAnswers(t *testing.T) {
+func TestFuseMountState(t *testing.T) {
 	dir := t.TempDir()
 	for _, path := range []string{"", dir, filepath.Join(dir, "missing")} {
-		live, err := fuseMountAnswers(path)
+		state, err := fuseMountState(path)
 		require.NoError(t, err, path)
-		require.False(t, live, path)
+		require.Equal(t, fuseMountAbsent, state, path)
 	}
+}
+
+// A dead skipped daemon's FUSE mount reports ENOTCONN to statfs, even when
+// stat is answered from cached attributes. That mount is detached lazily, so
+// containers still holding it can't make the detach fail, and the snapshot is
+// mounted with a new daemon.
+func TestMountDetachesDisconnectedMountOfDeadSkippedDaemon(t *testing.T) {
+	f := newUnservedFixture(t, func(string) {})
+	mountpoint := racache.RafsGlobalCache.Get(unservedSnapshotID).GetMountpoint()
+
+	origStatfs, origUnmount := statfs, unmount
+	t.Cleanup(func() { statfs, unmount = origStatfs, origUnmount })
+	statfs = func(path string, st *syscall.Statfs_t) error {
+		if path == mountpoint {
+			return syscall.ENOTCONN
+		}
+		return origStatfs(path, st)
+	}
+	var detached []string
+	unmount = func(path string, flags int) error {
+		if flags&syscall.MNT_DETACH == 0 {
+			return syscall.EBUSY
+		}
+		detached = append(detached, path)
+		return nil
+	}
+
+	bootstrap := filepath.Join(config.GetSnapshotsRootDir(), unservedSnapshotID, "fs", "image", "image.boot")
+	require.NoError(t, os.MkdirAll(filepath.Dir(bootstrap), 0755))
+	require.NoError(t, writeFakeV5Bootstrap(bootstrap))
+
+	_ = f.mount()
+
+	require.Equal(t, []string{mountpoint}, detached)
+	instance := racache.RafsGlobalCache.Get(unservedSnapshotID)
+	require.NotNil(t, instance)
+	require.NotEqual(t, f.d.ID(), instance.DaemonID, "the snapshot should be assigned to a new daemon")
 }

@@ -1143,13 +1143,15 @@ func (fs *Filesystem) retireUnservedRafs(ctx context.Context, rafs *racache.Rafs
 
 	// No socket answers, but a daemon whose socket file was removed, or whose
 	// record is missing, may still serve its FUSE mount.
-	if rafs.GetFsDriver() == config.FsDriverFusedev {
-		live, err := fuseMountAnswers(rafs.GetMountpoint())
+	isFusedev := rafs.GetFsDriver() == config.FsDriverFusedev
+	state := fuseMountAbsent
+	if isFusedev {
+		state, err = fuseMountState(rafs.GetMountpoint())
 		if err != nil {
 			return errors.Wrapf(err, "snapshot %s: cannot tell whether its mount %s is still served",
 				rafs.SnapshotID, rafs.GetMountpoint())
 		}
-		if live {
+		if state == fuseMountLive {
 			return errors.Errorf("snapshot %s is still mounted at %s by nydusd daemon %s, "+
 				"which the snapshotter does not manage because its configuration could not be loaded at recovery",
 				rafs.SnapshotID, rafs.GetMountpoint(), rafs.DaemonID)
@@ -1160,8 +1162,16 @@ func (fs *Filesystem) retireUnservedRafs(ctx context.Context, rafs *racache.Rafs
 		dedicated.ClearVestige()
 	}
 
-	if err := detachDisconnectedMount(rafs.GetMountpoint()); err != nil {
-		return errors.Wrapf(err, "snapshot %s", rafs.SnapshotID)
+	// The statfs result decides the detach for fusedev: stat may be answered
+	// from cached attributes and miss a disconnected mount.
+	if state == fuseMountDisconnected {
+		if err := detachMount(rafs.GetMountpoint()); err != nil {
+			return errors.Wrapf(err, "snapshot %s", rafs.SnapshotID)
+		}
+	} else if !isFusedev {
+		if err := detachDisconnectedMount(rafs.GetMountpoint()); err != nil {
+			return errors.Wrapf(err, "snapshot %s", rafs.SnapshotID)
+		}
 	}
 
 	log.L.Warnf("RAFS instance %s belongs to daemon %s, which is not running; mounting it with a new daemon",
@@ -1187,43 +1197,81 @@ func socketAcceptsConnections(path string) (bool, error) {
 	return false, errors.Wrapf(err, "connect to %s", path)
 }
 
-// fuseMountAnswers reports whether a filesystem is mounted at path and answers
-// statfs. A missing path, or a FUSE mount whose daemon is gone (ENOTCONN), does
-// not. FUSE always passes statfs to the daemon, so unlike stat it is never
-// answered from cached attributes. A daemon that has stopped serving requests
-// leaves statfs blocked, so after fuseMountProbeTimeout the check gives up with
-// an error and leaves the blocked call behind.
-func fuseMountAnswers(path string) (bool, error) {
+type fuseMount int
+
+const (
+	// No filesystem is mounted at the path, or the path doesn't exist.
+	fuseMountAbsent fuseMount = iota
+	// A filesystem is mounted at the path and answers.
+	fuseMountLive
+	// A FUSE mount is at the path but its daemon is gone (ENOTCONN).
+	fuseMountDisconnected
+)
+
+// Replaced in tests, which can't create FUSE mounts.
+var (
+	statfs  = syscall.Statfs
+	unmount = syscall.Unmount
+)
+
+// fuseMountState reports what is mounted at path, by statfs. FUSE always
+// passes statfs to the daemon, so unlike stat it is never answered from cached
+// attributes, and it fails with ENOTCONN once the daemon is gone. A daemon that
+// has stopped serving requests leaves statfs blocked, so after
+// fuseMountProbeTimeout the check gives up with an error and leaves the blocked
+// call behind.
+func fuseMountState(path string) (fuseMount, error) {
 	if path == "" {
-		return false, nil
+		return fuseMountAbsent, nil
 	}
 	type result struct {
-		live bool
-		err  error
+		state fuseMount
+		err   error
 	}
 	done := make(chan result, 1)
 	go func() {
 		var st syscall.Statfs_t
-		if err := syscall.Statfs(path, &st); err != nil {
-			if errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.ENOENT) {
-				done <- result{}
-				return
+		if err := statfs(path, &st); err != nil {
+			switch {
+			case errors.Is(err, syscall.ENOTCONN):
+				done <- result{state: fuseMountDisconnected}
+			case errors.Is(err, syscall.ENOENT):
+				done <- result{state: fuseMountAbsent}
+			default:
+				done <- result{err: errors.Wrapf(err, "statfs %s", path)}
 			}
-			done <- result{err: errors.Wrapf(err, "statfs %s", path)}
 			return
 		}
-		live, err := mount.IsMountpoint(path)
-		done <- result{live: live, err: err}
+		mounted, err := mount.IsMountpoint(path)
+		if mounted {
+			done <- result{state: fuseMountLive, err: err}
+			return
+		}
+		done <- result{state: fuseMountAbsent, err: err}
 	}()
 	select {
 	case r := <-done:
-		return r.live, r.err
+		return r.state, r.err
 	case <-time.After(fuseMountProbeTimeout):
-		return false, errors.Errorf("statfs %s did not return within %s", path, fuseMountProbeTimeout)
+		return fuseMountAbsent, errors.Errorf("statfs %s did not return within %s", path, fuseMountProbeTimeout)
 	}
 }
 
 const fuseMountProbeTimeout = time.Second
+
+// detachMount lazily detaches the mount at path, so containers still holding
+// files there don't make it fail with EBUSY. A path that is no longer a mount
+// point (EINVAL), as when ClearVestige already unmounted it, is not an error.
+func detachMount(path string) error {
+	if err := unmount(path, syscall.MNT_DETACH); err != nil {
+		if errors.Is(err, syscall.EINVAL) {
+			return nil
+		}
+		return errors.Wrapf(err, "detach disconnected mount %s", path)
+	}
+	log.L.Warnf("Detached disconnected mount %s", path)
+	return nil
+}
 
 // detachDisconnectedMount lazily detaches the FUSE mount at path if its daemon
 // is gone, which stat reports as ENOTCONN. Mount.Umount can't do this: it
@@ -1235,11 +1283,7 @@ func detachDisconnectedMount(path string) error {
 	if _, err := os.Stat(path); !errors.Is(err, syscall.ENOTCONN) {
 		return nil
 	}
-	if err := syscall.Unmount(path, syscall.MNT_DETACH); err != nil {
-		return errors.Wrapf(err, "detach disconnected mount %s", path)
-	}
-	log.L.Warnf("Detached disconnected mount %s", path)
-	return nil
+	return detachMount(path)
 }
 
 func (fs *Filesystem) GetDaemonByID(id string) (*daemon.Daemon, error) {
