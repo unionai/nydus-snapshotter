@@ -397,6 +397,17 @@ func (fs *Filesystem) Mount(ctx context.Context, snapshotID string, labels map[s
 	useSharedDaemon := fsDriver == config.FsDriverFscache || isSharedFusedev
 
 	rafs := racache.RafsGlobalCache.Get(rafsKey)
+	if rafs != nil && fs.isUnservedRafs(rafs) {
+		// Recovery skips a daemon whose configuration cannot be loaded but still
+		// caches its RAFS instances, so no daemon serves this one. Drop it and
+		// mount the snapshot again with a new daemon.
+		log.L.Warnf("RAFS instance %s belongs to daemon %s, which is not managed; mounting it with a new daemon",
+			rafsKey, rafs.DaemonID)
+		if err := fs.umountRafsInstance(rafs); err != nil {
+			return errors.Wrapf(err, "drop unserved RAFS instance %s", rafsKey)
+		}
+		rafs = nil
+	}
 	if rafs != nil && idMapping == nil {
 		// Instance already exists and no remap-ids needed — safe to reuse.
 		return nil
@@ -1073,6 +1084,20 @@ func (fs *Filesystem) getDaemonByRafs(rafs *racache.Rafs) (*daemon.Daemon, error
 	}
 
 	return nil, errdefs.ErrNotFound
+}
+
+// isUnservedRafs reports whether rafs needs a nydusd daemon but its daemon is
+// not managed by the snapshotter.
+func (fs *Filesystem) isUnservedRafs(rafs *racache.Rafs) bool {
+	if config.GetDaemonMode() == config.DaemonModeNone {
+		return false
+	}
+	switch rafs.GetFsDriver() {
+	case config.FsDriverFscache, config.FsDriverFusedev:
+		_, err := fs.getDaemonByRafs(rafs)
+		return err != nil
+	}
+	return false
 }
 
 func (fs *Filesystem) GetDaemonByID(id string) (*daemon.Daemon, error) {
