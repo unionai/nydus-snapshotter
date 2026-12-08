@@ -1103,14 +1103,14 @@ func (fs *Filesystem) isUnservedRafs(rafs *racache.Rafs) bool {
 }
 
 // retireUnservedRafs prepares an unserved RAFS instance to be mounted again by
-// a new daemon. If a fusedev instance's mountpoint is still a mount that
-// answers, or the API socket of the instance's dedicated daemon still
-// accepts connections, or its state can't be determined, the instance is kept
-// and an error names that daemon: mounting over a live nydusd would leave it
-// running with nothing managing it. If the daemon is gone, its mountpoint and
-// socket are cleared as on a daemon restart, a disconnected FUSE mount left at
-// the instance's mountpoint is detached, and the instance is dropped from the
-// cache and the store. The daemon's own record is kept.
+// a new daemon. The instance is kept, and an error names its daemon, if the
+// API socket of its dedicated daemon still accepts connections, if its fusedev
+// mountpoint is still a mount that answers statfs, or if either can't be
+// determined: mounting over a live nydusd would leave it running with nothing
+// managing it. If the daemon is gone, its mountpoint and socket are cleared as
+// on a daemon restart, a disconnected FUSE mount left at the instance's
+// mountpoint is detached, and the instance is dropped from the cache and the
+// store. The daemon's own record is kept.
 //
 // A shared daemon's mountpoint and socket may already belong to the shared
 // daemon started in its place, so they are left alone.
@@ -1120,9 +1120,29 @@ func (fs *Filesystem) retireUnservedRafs(ctx context.Context, rafs *racache.Rafs
 		return errors.Wrapf(err, "get manager for RAFS instance %s", rafs.SnapshotID)
 	}
 
-	// A daemon whose socket is gone may still be running and serving its FUSE
-	// mount, so a mount that answers stat is left alone. A dead daemon's mount
-	// reports ENOTCONN instead.
+	var dedicated *daemon.Daemon
+	if rafs.DaemonID != "" {
+		d, err := fsManager.LoadStoredDaemon(ctx, rafs.DaemonID)
+		if err != nil && !errdefs.IsNotFound(err) {
+			return errors.Wrapf(err, "load daemon %s of RAFS instance %s", rafs.DaemonID, rafs.SnapshotID)
+		}
+		if err == nil && !d.IsSharedDaemon() {
+			dedicated = d
+			listening, err := socketAcceptsConnections(d.GetAPISock())
+			if err != nil {
+				return errors.Wrapf(err, "snapshot %s: cannot tell whether nydusd daemon %s (pid %d), "+
+					"which the snapshotter does not manage, is still running", rafs.SnapshotID, d.ID(), d.Pid())
+			}
+			if listening {
+				return errors.Errorf("snapshot %s is served by nydusd daemon %s (pid %d, socket %s, mountpoint %s), "+
+					"which the snapshotter does not manage because its configuration could not be loaded at recovery",
+					rafs.SnapshotID, d.ID(), d.Pid(), d.GetAPISock(), d.HostMountpoint())
+			}
+		}
+	}
+
+	// No socket answers, but a daemon whose socket file was removed, or whose
+	// record is missing, may still serve its FUSE mount.
 	if rafs.GetFsDriver() == config.FsDriverFusedev {
 		live, err := fuseMountAnswers(rafs.GetMountpoint())
 		if err != nil {
@@ -1136,24 +1156,8 @@ func (fs *Filesystem) retireUnservedRafs(ctx context.Context, rafs *racache.Rafs
 		}
 	}
 
-	if rafs.DaemonID != "" {
-		d, err := fsManager.LoadStoredDaemon(ctx, rafs.DaemonID)
-		if err != nil && !errdefs.IsNotFound(err) {
-			return errors.Wrapf(err, "load daemon %s of RAFS instance %s", rafs.DaemonID, rafs.SnapshotID)
-		}
-		if err == nil && !d.IsSharedDaemon() {
-			listening, err := socketAcceptsConnections(d.GetAPISock())
-			if err != nil {
-				return errors.Wrapf(err, "snapshot %s: cannot tell whether nydusd daemon %s (pid %d), "+
-					"which the snapshotter does not manage, is still running", rafs.SnapshotID, d.ID(), d.Pid())
-			}
-			if listening {
-				return errors.Errorf("snapshot %s is served by nydusd daemon %s (pid %d, socket %s, mountpoint %s), "+
-					"which the snapshotter does not manage because its configuration could not be loaded at recovery",
-					rafs.SnapshotID, d.ID(), d.Pid(), d.GetAPISock(), d.HostMountpoint())
-			}
-			d.ClearVestige()
-		}
+	if dedicated != nil {
+		dedicated.ClearVestige()
 	}
 
 	if err := detachDisconnectedMount(rafs.GetMountpoint()); err != nil {
@@ -1184,20 +1188,42 @@ func socketAcceptsConnections(path string) (bool, error) {
 }
 
 // fuseMountAnswers reports whether a filesystem is mounted at path and answers
-// stat. A missing path, or a FUSE mount whose daemon is gone (ENOTCONN), does
-// not.
+// statfs. A missing path, or a FUSE mount whose daemon is gone (ENOTCONN), does
+// not. FUSE always passes statfs to the daemon, so unlike stat it is never
+// answered from cached attributes. A daemon that has stopped serving requests
+// leaves statfs blocked, so after fuseMountProbeTimeout the check gives up with
+// an error and leaves the blocked call behind.
 func fuseMountAnswers(path string) (bool, error) {
 	if path == "" {
 		return false, nil
 	}
-	if _, err := os.Stat(path); err != nil {
-		if errors.Is(err, syscall.ENOTCONN) || errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
+	type result struct {
+		live bool
+		err  error
 	}
-	return mount.IsMountpoint(path)
+	done := make(chan result, 1)
+	go func() {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(path, &st); err != nil {
+			if errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.ENOENT) {
+				done <- result{}
+				return
+			}
+			done <- result{err: errors.Wrapf(err, "statfs %s", path)}
+			return
+		}
+		live, err := mount.IsMountpoint(path)
+		done <- result{live: live, err: err}
+	}()
+	select {
+	case r := <-done:
+		return r.live, r.err
+	case <-time.After(fuseMountProbeTimeout):
+		return false, errors.Errorf("statfs %s did not return within %s", path, fuseMountProbeTimeout)
+	}
 }
+
+const fuseMountProbeTimeout = time.Second
 
 // detachDisconnectedMount lazily detaches the FUSE mount at path if its daemon
 // is gone, which stat reports as ENOTCONN. Mount.Umount can't do this: it

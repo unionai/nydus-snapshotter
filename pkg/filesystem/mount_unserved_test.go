@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	snpkg "github.com/containerd/containerd/v2/pkg/snapshotters"
@@ -216,7 +217,7 @@ func TestMountRefusesRafsOfLiveSkippedDaemon(t *testing.T) {
 // running, so its instance is kept and the mount fails. /proc stands in for
 // the daemon's FUSE mount, which the test can't create.
 func TestMountRefusesRafsWhoseMountStillAnswers(t *testing.T) {
-	if live, err := fuseMountAnswers("/proc"); err != nil || !live {
+	if !mountedAt("/proc") {
 		t.Skip("/proc is not a mountpoint here")
 	}
 	f := newUnservedFixture(t, func(string) {})
@@ -233,4 +234,28 @@ func TestMountRefusesRafsWhoseMountStillAnswers(t *testing.T) {
 	daemonIDs, snapshotIDs := f.stored(t)
 	require.Equal(t, []string{f.d.ID()}, daemonIDs)
 	require.Equal(t, []string{unservedSnapshotID}, snapshotIDs)
+}
+
+// mountedAt reports whether mountinfo lists a mount at path, independently of
+// the helpers under test.
+func mountedAt(path string) bool {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if fields := strings.Fields(line); len(fields) > 4 && fields[4] == path {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFuseMountAnswers(t *testing.T) {
+	dir := t.TempDir()
+	for _, path := range []string{"", dir, filepath.Join(dir, "missing")} {
+		live, err := fuseMountAnswers(path)
+		require.NoError(t, err, path)
+		require.False(t, live, path)
+	}
 }
