@@ -121,13 +121,17 @@ type reconcileRound struct {
 	criSeen map[string]struct{}
 	// criRefs holds the refs of CRI-sourced mounts.
 	criRefs map[string]struct{}
+	// idleRefs holds the refs of renewable mounts on daemons that are not
+	// running. They keep their metrics but not their store entries.
+	idleRefs map[string]struct{}
 }
 
 func newReconcileRound() *reconcileRound {
 	return &reconcileRound{
-		live:    make(map[string]struct{}),
-		criSeen: make(map[string]struct{}),
-		criRefs: make(map[string]struct{}),
+		live:     make(map[string]struct{}),
+		criSeen:  make(map[string]struct{}),
+		criRefs:  make(map[string]struct{}),
+		idleRefs: make(map[string]struct{}),
 	}
 }
 
@@ -139,6 +143,9 @@ func (r *reconcileRound) metricRefs() map[string]struct{} {
 		refs[ref] = struct{}{}
 	}
 	for ref := range r.criRefs {
+		refs[ref] = struct{}{}
+	}
+	for ref := range r.idleRefs {
 		refs[ref] = struct{}{}
 	}
 	return refs
@@ -167,38 +174,67 @@ func reconcileCredentials(ctx context.Context, managers []*mgr.Manager) {
 
 	for _, m := range managers {
 		for _, d := range m.ListDaemons() {
-			reconcileDaemon(ctx, d, d.State() == types.DaemonStateRunning, d.RafsCache.List(), round)
+			if d.State() != types.DaemonStateRunning {
+				// A daemon being restarted still serves its mounts
+				// afterwards. Record them so their metrics and
+				// fingerprints survive the restart, and leave renewal
+				// to a pass that finds the daemon running.
+				round.record(mountKeys(&d.RafsCache), false)
+				continue
+			}
+			renewDaemonCredentials(ctx, d, d.RafsCache.List(), round)
 		}
 	}
 
 	round.finish()
 }
 
-// reconcileDaemon renews a running daemon's mounts. A daemon being restarted
-// still serves its mounts afterwards, so they are recorded to keep their
-// metrics, fingerprints and store entries through the restart, and renewal
-// waits for a pass that finds the daemon running.
-func reconcileDaemon(ctx context.Context, d authUpdater, running bool, instances map[string]*rafs.Rafs, round *reconcileRound) {
-	if !running {
-		round.record(instances)
-		return
-	}
-	renewDaemonCredentials(ctx, d, instances, round)
+// mountKey is what a renewal pass needs to know about a mount it does not
+// renew.
+type mountKey struct {
+	snapshotID string
+	imageID    string
+	source     auth.CredentialSource
 }
 
-// record marks instances as seen without renewing them.
-func (r *reconcileRound) record(instances map[string]*rafs.Rafs) {
-	for _, inst := range instances {
-		if inst.ImageID == "" {
+// mountKeys reads the keys of a daemon's mounts under the cache lock. It
+// reads only fields fixed before a mount is added to the cache: a daemon
+// that is not running may be one being set up, whose mount path still
+// writes other fields of its instances.
+func mountKeys(c *rafs.Cache) []mountKey {
+	c.Lock()
+	defer c.Unlock()
+	keys := make([]mountKey, 0, len(c.ListLocked()))
+	for _, r := range c.ListLocked() {
+		keys = append(keys, mountKey{snapshotID: r.SnapshotID, imageID: r.ImageID, source: auth.CredentialSource(r.CredentialSource)})
+	}
+	return keys
+}
+
+func keysOf(instances map[string]*rafs.Rafs) []mountKey {
+	keys := make([]mountKey, 0, len(instances))
+	for _, r := range instances {
+		keys = append(keys, mountKey{snapshotID: r.SnapshotID, imageID: r.ImageID, source: auth.CredentialSource(r.CredentialSource)})
+	}
+	return keys
+}
+
+// record marks mounts as seen. A renewable mount keeps its ref's store entry
+// from eviction only while its daemon is running: nothing renews the entry
+// otherwise, and a later pull would be served a credential gone stale.
+func (r *reconcileRound) record(keys []mountKey, running bool) {
+	for _, k := range keys {
+		if k.imageID == "" {
 			continue
 		}
-		source := auth.CredentialSource(inst.CredentialSource)
 		switch {
-		case source == auth.CredentialSourceCRI:
-			r.criSeen[inst.SnapshotID] = struct{}{}
-			r.criRefs[inst.ImageID] = struct{}{}
-		case source.Renewable():
-			r.live[inst.ImageID] = struct{}{}
+		case k.source == auth.CredentialSourceCRI:
+			r.criSeen[k.snapshotID] = struct{}{}
+			r.criRefs[k.imageID] = struct{}{}
+		case k.source.Renewable() && running:
+			r.live[k.imageID] = struct{}{}
+		case k.source.Renewable():
+			r.idleRefs[k.imageID] = struct{}{}
 		}
 	}
 }
@@ -213,7 +249,7 @@ func (r *reconcileRound) finish() {
 // renewDaemonCredentials renews the credentials of one daemon's RAFS
 // instances and pushes the ones that changed.
 func renewDaemonCredentials(ctx context.Context, d authUpdater, instances map[string]*rafs.Rafs, round *reconcileRound) {
-	round.record(instances)
+	round.record(keysOf(instances), true)
 	for _, r := range instances {
 		if r.ImageID == "" {
 			continue

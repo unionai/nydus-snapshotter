@@ -445,23 +445,43 @@ func TestReconcileKeepsMountsOfRestartingDaemon(t *testing.T) {
 	stubRenewal(t, nil, nil)
 	calls := stubKubelet(t, &auth.PassKeyChain{Username: "fake-kubelet-user", Password: "fake-token"})
 	instances := map[string]*rafs.Rafs{"snap-cri": criMount("snap-cri", ref)}
-	pass := func(d *fakeDaemon, running bool) {
+	cache := rafs.NewRafsCache()
+	cache.Add(criMount("snap-cri", ref))
+
+	running := func() {
 		round := newReconcileRound()
-		reconcileDaemon(t.Context(), d, running, instances, round)
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, instances, round)
+		round.finish()
+	}
+	restarting := func() {
+		round := newReconcileRound()
+		round.record(mountKeys(&cache), false)
 		round.finish()
 	}
 
-	pass(&fakeDaemon{}, true)
+	running()
 	require.Equal(t, map[string]float64{"success": 1}, renewalCounts(t, ref))
 
-	restarting := &fakeDaemon{}
-	pass(restarting, false)
-	assert.Empty(t, restarting.pushed, "nothing is pushed to a daemon that is not running")
+	restarting()
 	assert.Equal(t, 1, *calls, "no provider is asked for a daemon that is not running")
 	assert.Equal(t, map[string]float64{"success": 1}, renewalCounts(t, ref), "series kept through the restart")
 	assert.NotEmpty(t, criPushed.get("snap-cri"), "fingerprint kept through the restart")
 
 	renewFromKubelet = func(string) *auth.PassKeyChain { return nil }
-	pass(&fakeDaemon{}, true)
+	running()
 	assert.Equal(t, map[string]float64{"success": 1, "failure": 1}, renewalCounts(t, ref))
+}
+
+// A renewable mount on a daemon that is not running keeps its ref's series
+// but not its store entry, which nothing renews in the meantime.
+func TestRecordIdleRenewableMount(t *testing.T) {
+	const ref = "registry.example.com/team/app:idle-renewable"
+	cache := rafs.NewRafsCache()
+	cache.Add(&rafs.Rafs{SnapshotID: "snap-renewable", ImageID: ref, CredentialSource: string(auth.CredentialSourceRenewable)})
+
+	round := newReconcileRound()
+	round.record(mountKeys(&cache), false)
+
+	assert.NotContains(t, round.live, ref, "the store entry may be evicted")
+	assert.Contains(t, round.metricRefs(), ref, "the series are kept")
 }
