@@ -45,6 +45,7 @@ import (
 	"github.com/containerd/nydus-snapshotter/pkg/stargz"
 	"github.com/containerd/nydus-snapshotter/pkg/tarfs"
 	"github.com/containerd/nydus-snapshotter/pkg/utils/erofs"
+	"github.com/containerd/nydus-snapshotter/pkg/utils/mount"
 )
 
 type Filesystem struct {
@@ -1102,7 +1103,8 @@ func (fs *Filesystem) isUnservedRafs(rafs *racache.Rafs) bool {
 }
 
 // retireUnservedRafs prepares an unserved RAFS instance to be mounted again by
-// a new daemon. If the API socket of the instance's dedicated daemon still
+// a new daemon. If a fusedev instance's mountpoint is still a mount that
+// answers, or the API socket of the instance's dedicated daemon still
 // accepts connections, or its state can't be determined, the instance is kept
 // and an error names that daemon: mounting over a live nydusd would leave it
 // running with nothing managing it. If the daemon is gone, its mountpoint and
@@ -1116,6 +1118,22 @@ func (fs *Filesystem) retireUnservedRafs(ctx context.Context, rafs *racache.Rafs
 	fsManager, err := fs.getManager(rafs.GetFsDriver())
 	if err != nil {
 		return errors.Wrapf(err, "get manager for RAFS instance %s", rafs.SnapshotID)
+	}
+
+	// A daemon whose socket is gone may still be running and serving its FUSE
+	// mount, so a mount that answers stat is left alone. A dead daemon's mount
+	// reports ENOTCONN instead.
+	if rafs.GetFsDriver() == config.FsDriverFusedev {
+		live, err := fuseMountAnswers(rafs.GetMountpoint())
+		if err != nil {
+			return errors.Wrapf(err, "snapshot %s: cannot tell whether its mount %s is still served",
+				rafs.SnapshotID, rafs.GetMountpoint())
+		}
+		if live {
+			return errors.Errorf("snapshot %s is still mounted at %s by nydusd daemon %s, "+
+				"which the snapshotter does not manage because its configuration could not be loaded at recovery",
+				rafs.SnapshotID, rafs.GetMountpoint(), rafs.DaemonID)
+		}
 	}
 
 	if rafs.DaemonID != "" {
@@ -1163,6 +1181,22 @@ func socketAcceptsConnections(path string) (bool, error) {
 		return false, nil
 	}
 	return false, errors.Wrapf(err, "connect to %s", path)
+}
+
+// fuseMountAnswers reports whether a filesystem is mounted at path and answers
+// stat. A missing path, or a FUSE mount whose daemon is gone (ENOTCONN), does
+// not.
+func fuseMountAnswers(path string) (bool, error) {
+	if path == "" {
+		return false, nil
+	}
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, syscall.ENOTCONN) || errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return mount.IsMountpoint(path)
 }
 
 // detachDisconnectedMount lazily detaches the FUSE mount at path if its daemon

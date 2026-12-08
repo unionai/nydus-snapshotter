@@ -211,3 +211,26 @@ func TestMountRefusesRafsOfLiveSkippedDaemon(t *testing.T) {
 		})
 	}
 }
+
+// A skipped daemon whose socket is gone but whose mount still answers may be
+// running, so its instance is kept and the mount fails. /proc stands in for
+// the daemon's FUSE mount, which the test can't create.
+func TestMountRefusesRafsWhoseMountStillAnswers(t *testing.T) {
+	if live, err := fuseMountAnswers("/proc"); err != nil || !live {
+		t.Skip("/proc is not a mountpoint here")
+	}
+	f := newUnservedFixture(t, func(string) {})
+	racache.RafsGlobalCache.Get(unservedSnapshotID).SetMountpoint("/proc")
+
+	err := f.mount()
+
+	require.ErrorContains(t, err, "still mounted at /proc")
+	require.ErrorContains(t, err, f.d.ID())
+	instance := racache.RafsGlobalCache.Get(unservedSnapshotID)
+	require.NotNil(t, instance)
+	require.Equal(t, f.d.ID(), instance.DaemonID)
+
+	daemonIDs, snapshotIDs := f.stored(t)
+	require.Equal(t, []string{f.d.ID()}, daemonIDs)
+	require.Equal(t, []string{unservedSnapshotID}, snapshotIDs)
+}
