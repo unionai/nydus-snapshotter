@@ -324,11 +324,15 @@ func TestRafsCredentialSourceRoundTrip(t *testing.T) {
 		"snap-none":      "none",
 	}
 	for id, source := range sources {
-		require.NoError(t, db.AddRafsInstance(ctx, &rafs.Rafs{
+		r := &rafs.Rafs{
 			SnapshotID:       id,
 			ImageID:          "registry.example.com/team/app:v1",
 			CredentialSource: source,
-		}))
+		}
+		if source == "cri" {
+			r.CredentialUsername = "fake-kubelet-user"
+		}
+		require.NoError(t, db.AddRafsInstance(ctx, r))
 	}
 	// A record in the shape written before the source was tracked.
 	require.NoError(t, db.db.Update(func(tx *bolt.Tx) error {
@@ -344,8 +348,10 @@ func TestRafsCredentialSourceRoundTrip(t *testing.T) {
 	defer db.Close()
 
 	got := make(map[string]string)
+	users := make(map[string]string)
 	require.NoError(t, db.WalkRafsInstances(ctx, func(r *rafs.Rafs) error {
 		got[r.SnapshotID] = r.CredentialSource
+		users[r.SnapshotID] = r.CredentialUsername
 		return nil
 	}))
 
@@ -354,4 +360,17 @@ func TestRafsCredentialSourceRoundTrip(t *testing.T) {
 		want[id] = source
 	}
 	assert.Equal(t, want, got)
+	assert.Equal(t, "fake-kubelet-user", users["snap-cri"])
+	assert.Empty(t, users["snap-renewable"])
+	assert.Empty(t, users["snap-legacy"])
+
+	// The record carries the username and no secret.
+	require.NoError(t, db.db.View(func(tx *bolt.Tx) error {
+		var fields map[string]any
+		require.NoError(t, json.Unmarshal(getInstancesBucket(tx).Get([]byte("snap-cri")), &fields))
+		for k := range fields {
+			assert.NotRegexp(t, "(?i)pass|secret|token", k)
+		}
+		return nil
+	}))
 }

@@ -32,6 +32,24 @@ const (
 	CredentialSourceOther CredentialSource = "other"
 )
 
+// CredentialOrigin describes where a mount's credential came from without
+// carrying its secret.
+type CredentialOrigin struct {
+	Source CredentialSource
+	// Username is set only for a CRI credential, whose renewal must keep
+	// the same identity.
+	Username string
+}
+
+// OriginOf builds the origin to record for a credential from source.
+func OriginOf(kc *PassKeyChain, source CredentialSource) CredentialOrigin {
+	origin := CredentialOrigin{Source: source}
+	if source == CredentialSourceCRI && kc != nil {
+		origin.Username = kc.Username
+	}
+	return origin
+}
+
 // Renewable reports whether the renewal loop may replace a credential from
 // this source.
 func (s CredentialSource) Renewable() bool {

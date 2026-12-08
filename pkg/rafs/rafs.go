@@ -126,6 +126,10 @@ type Rafs struct {
 	// credential the mount was set up with. Records written before it was
 	// tracked leave it empty.
 	CredentialSource string
+	// CredentialUsername is the username of a credential that came with the
+	// CRI request. Renewal uses it to check that a replacement is the same
+	// identity. The secret is never recorded.
+	CredentialUsername string
 }
 
 func NewRafs(snapshotID, imageID, fsDriver string) (*Rafs, error) {
@@ -169,12 +173,14 @@ func (r *Rafs) UpdateUnderlyingFiles(files []string, daemonCache *Cache) {
 	RafsGlobalCache.Unlock()
 }
 
-// SetCredentialSource records where the mount's registry credential came
-// from. It takes the global cache lock because the instance is already
-// registered there and List() reads every field.
-func (r *Rafs) SetCredentialSource(source string) {
+// SetCredentialOrigin records where the mount's registry credential came
+// from and, for some sources, its username. It takes the global cache lock
+// because the instance is already registered there and List() reads every
+// field.
+func (r *Rafs) SetCredentialOrigin(source, username string) {
 	RafsGlobalCache.Lock()
 	r.CredentialSource = source
+	r.CredentialUsername = username
 	RafsGlobalCache.Unlock()
 }
 

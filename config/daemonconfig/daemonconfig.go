@@ -196,17 +196,17 @@ func DumpConfigString(c interface{}) (string, error) {
 }
 
 // Achieve a daemon configuration from template or snapshotter's configuration.
-// It returns the source of the registry credential it filled in, so the
-// renewal loop knows whether it may replace it later.
+// It returns where the registry credential it filled in came from, so the
+// renewal loop knows whether and how it may replace it later.
 func SupplementDaemonConfig(c DaemonConfig, imageID, snapshotID string,
-	vpcRegistry bool, labels map[string]string, params map[string]string) (auth.CredentialSource, error) {
+	vpcRegistry bool, labels map[string]string, params map[string]string) (auth.CredentialOrigin, error) {
 
 	image, err := registry.ParseImage(imageID)
 	if err != nil {
-		return auth.CredentialSourceUnknown, errors.Wrapf(err, "parse image %s", imageID)
+		return auth.CredentialOrigin{}, errors.Wrapf(err, "parse image %s", imageID)
 	}
 
-	source := auth.CredentialSourceNone
+	origin := auth.CredentialOrigin{Source: auth.CredentialSourceNone}
 
 	backendType, _ := c.StorageBackend()
 
@@ -228,8 +228,8 @@ func SupplementDaemonConfig(c DaemonConfig, imageID, snapshotID string,
 		// If no auth is provided, don't touch auth from provided nydusd configuration file.
 		// We don't validate the original nydusd auth from configuration file since it can be empty
 		// when repository is public.
-		var keyChain *auth.PassKeyChain
-		keyChain, source = auth.GetRegistryKeyChainWithSource(imageID, labels)
+		keyChain, source := auth.GetRegistryKeyChainWithSource(imageID, labels)
+		origin = auth.OriginOf(keyChain, source)
 		c.Supplement(effectiveHost, image.Repo, snapshotID, params)
 		c.FillAuth(keyChain)
 		_, bc := c.StorageBackend()
@@ -244,10 +244,10 @@ func SupplementDaemonConfig(c DaemonConfig, imageID, snapshotID string,
 	case backendTypeLocalfs, backendTypeOss, backendTypeS3:
 		c.Supplement("", "", snapshotID, params)
 	default:
-		return auth.CredentialSourceUnknown, errors.Errorf("unknown backend type %s", backendType)
+		return auth.CredentialOrigin{}, errors.Errorf("unknown backend type %s", backendType)
 	}
 
-	return source, nil
+	return origin, nil
 }
 
 // selectMirrorHost loads mirror configs for the given registry host and returns the host and

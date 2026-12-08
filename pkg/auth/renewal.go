@@ -163,3 +163,42 @@ func (s *credentialStore) Entries() []credentialEntry {
 	}
 	return result
 }
+
+// kubeletRenewalProvider returns the kubelet credential-provider plugin
+// provider, or nil when it is not configured. It is a variable so tests can
+// substitute a fake.
+var kubeletRenewalProvider = func() AuthProvider {
+	kubeletProviderMu.Lock()
+	defer kubeletProviderMu.Unlock()
+	if kubeletProvider == nil {
+		return nil
+	}
+	return kubeletProvider
+}
+
+// RenewFromKubelet asks only the kubelet credential-provider plugins for ref.
+// It serves mounts whose credential came with the CRI request: kubelet runs
+// the same plugins to build that credential, so their answer can stand in
+// for it, while the other renewable providers may answer with a different
+// identity. The result is not added to the renewal store, which only holds
+// credentials for mounts with a renewable source. Returns nil when the
+// provider is not configured or has no credential.
+func RenewFromKubelet(ref string) *PassKeyChain {
+	p := kubeletRenewalProvider()
+	if p == nil {
+		return nil
+	}
+	req := &AuthRequest{Ref: ref}
+	if renewalStore != nil {
+		req.ValidUntil = time.Now().Add(renewalStore.renewInterval)
+	}
+	kc, err := p.GetCredentials(req)
+	if kc == nil {
+		logger := log.L.WithField("ref", ref)
+		if err != nil {
+			logger = logger.WithError(err)
+		}
+		logger.Debug("kubelet credential provider returned no credentials")
+	}
+	return kc
+}

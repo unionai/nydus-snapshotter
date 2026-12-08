@@ -8,6 +8,9 @@ package snapshot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"sync"
 	"time"
 
 	"github.com/containerd/log"
@@ -46,16 +49,71 @@ func credentialRenewalLoop(ctx context.Context, interval time.Duration, managers
 }
 
 // Indirections over the auth package so tests can stand in for the
-// renewable providers.
+// providers.
 var (
 	getStoredCredential = auth.GetStoredCredential
 	renewCredential     = auth.RenewCredential
+	renewFromKubelet    = auth.RenewFromKubelet
 )
+
+// criPushed holds, per snapshot, a fingerprint of the last credential pushed
+// to a CRI-sourced mount. Such mounts have no renewal store entry to compare
+// against, and the fingerprint keeps the secret itself out of memory.
+var criPushed = &fingerprints{m: make(map[string]string)}
+
+// fingerprints is a mutex-guarded map from snapshot ID to fingerprint.
+// Reconciliations never overlap, but tests reset it while an earlier test's
+// renewal goroutine may still be running.
+type fingerprints struct {
+	mu sync.Mutex
+	m  map[string]string
+}
+
+func (f *fingerprints) get(id string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.m[id]
+}
+
+func (f *fingerprints) set(id, fp string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.m[id] = fp
+}
+
+// retain drops every entry whose snapshot ID is not in keep.
+func (f *fingerprints) retain(keep map[string]struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for id := range f.m {
+		if _, ok := keep[id]; !ok {
+			delete(f.m, id)
+		}
+	}
+}
+
+func (f *fingerprints) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.m = make(map[string]string)
+}
 
 // authUpdater pushes a renewed credential to the daemon serving a mount.
 type authUpdater interface {
 	ID() string
 	UpdateAuthConfig(snapshotID string, kc *auth.PassKeyChain) error
+}
+
+// reconcileRound collects what one reconciliation saw across all daemons.
+type reconcileRound struct {
+	// live holds the refs of mounts with a renewable source.
+	live map[string]struct{}
+	// criSeen holds the snapshot IDs of CRI-sourced mounts.
+	criSeen map[string]struct{}
+}
+
+func newReconcileRound() *reconcileRound {
+	return &reconcileRound{live: make(map[string]struct{}), criSeen: make(map[string]struct{})}
 }
 
 // reconcileCredentials reconciles the credential store against the live RAFS
@@ -73,37 +131,46 @@ type authUpdater interface {
 // identity than the one a mount was set up with, so pushing their answer to
 // a mount that got its credential from labels or the CRI request can take
 // away its access to the image. A record written before the source was
-// tracked is skipped for the same reason.
+// tracked is skipped for the same reason. A CRI-sourced mount is renewed
+// only from the kubelet credential-provider plugins, and only with the same
+// username; see renewCRIMount.
 func reconcileCredentials(ctx context.Context, managers []*mgr.Manager) {
-	live := make(map[string]struct{})
+	round := newReconcileRound()
 
 	for _, m := range managers {
 		for _, d := range m.ListDaemons() {
 			if d.State() != types.DaemonStateRunning {
 				continue
 			}
-			renewDaemonCredentials(ctx, d, d.RafsCache.List(), live)
+			renewDaemonCredentials(ctx, d, d.RafsCache.List(), round)
 		}
 	}
 
-	auth.EvictStaleCredentials(live)
+	auth.EvictStaleCredentials(round.live)
+	criPushed.retain(round.criSeen)
 }
 
 // renewDaemonCredentials renews the credentials of one daemon's RAFS
-// instances, pushes the ones that changed, and adds each renewed ref to live.
-func renewDaemonCredentials(ctx context.Context, d authUpdater, instances map[string]*rafs.Rafs, live map[string]struct{}) {
+// instances and pushes the ones that changed.
+func renewDaemonCredentials(ctx context.Context, d authUpdater, instances map[string]*rafs.Rafs, round *reconcileRound) {
 	for _, r := range instances {
 		if r.ImageID == "" {
 			continue
 		}
 
 		logger := log.G(ctx).WithField("ref", r.ImageID).WithField("snapshot", r.SnapshotID)
-		if !auth.CredentialSource(r.CredentialSource).Renewable() {
+		source := auth.CredentialSource(r.CredentialSource)
+		if source == auth.CredentialSourceCRI {
+			round.criSeen[r.SnapshotID] = struct{}{}
+			renewCRIMount(ctx, d, r)
+			continue
+		}
+		if !source.Renewable() {
 			logger.WithField("source", r.CredentialSource).Debug("skipping credential renewal for non-renewable source")
 			continue
 		}
 
-		live[r.ImageID] = struct{}{}
+		round.live[r.ImageID] = struct{}{}
 
 		old := getStoredCredential(r.ImageID)
 		logger.Debug("renewing credential entry")
@@ -117,4 +184,48 @@ func renewDaemonCredentials(ctx context.Context, d authUpdater, instances map[st
 				Warn("failed to hot-reload auth config")
 		}
 	}
+}
+
+// renewCRIMount renews a mount whose credential came with the CRI request.
+// Kubelet builds that credential from its own credential-provider plugins,
+// so the snapshotter's kubelet provider, running the same plugins, can
+// refresh it. The username check guards against the plugins now answering
+// with a different identity than the one kubelet sent, such as when the
+// credential came from an imagePullSecret. No other provider is asked: its
+// identity for the host can differ from kubelet's.
+//
+// A CRI-sourced mount does not keep the ref's store entry live, because its
+// renewal never reads or writes the store.
+func renewCRIMount(ctx context.Context, d authUpdater, r *rafs.Rafs) {
+	logger := log.G(ctx).WithField("ref", r.ImageID).WithField("snapshot", r.SnapshotID)
+	if r.CredentialUsername == "" {
+		// A token without a username names no identity to match.
+		logger.Debug("skipping credential renewal for CRI mount without a recorded username")
+		return
+	}
+
+	kc := renewFromKubelet(r.ImageID)
+	if kc == nil {
+		return
+	}
+	if kc.Username != r.CredentialUsername {
+		logger.Debug("skipping credential renewal: kubelet provider answered with a different username")
+		return
+	}
+
+	fp := fingerprint(kc)
+	if criPushed.get(r.SnapshotID) == fp {
+		return
+	}
+	if err := d.UpdateAuthConfig(r.SnapshotID, kc); err != nil {
+		logger.WithError(err).WithField("daemon", d.ID()).
+			Warn("failed to hot-reload auth config")
+		return
+	}
+	criPushed.set(r.SnapshotID, fp)
+}
+
+func fingerprint(kc *auth.PassKeyChain) string {
+	sum := sha256.Sum256([]byte(kc.ToBase64()))
+	return hex.EncodeToString(sum[:])
 }

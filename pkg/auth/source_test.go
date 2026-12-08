@@ -137,3 +137,26 @@ func TestCredentialSourceRenewable(t *testing.T) {
 	}
 	assert.True(t, CredentialSourceRenewable.Renewable())
 }
+
+func TestOriginOfRecordsUsernameOnlyForCRI(t *testing.T) {
+	kc := &PassKeyChain{Username: "fake-user", Password: "fake-pass"}
+	assert.Equal(t, CredentialOrigin{Source: CredentialSourceCRI, Username: "fake-user"}, OriginOf(kc, CredentialSourceCRI))
+	assert.Equal(t, CredentialOrigin{Source: CredentialSourceRenewable}, OriginOf(kc, CredentialSourceRenewable))
+	assert.Equal(t, CredentialOrigin{Source: CredentialSourceLabels}, OriginOf(kc, CredentialSourceLabels))
+	assert.Equal(t, CredentialOrigin{Source: CredentialSourceNone}, OriginOf(nil, CredentialSourceNone))
+}
+
+func TestRenewFromKubelet(t *testing.T) {
+	const ref = "registry.example.com/team/app:v1"
+	oldProvider, oldStore := kubeletRenewalProvider, renewalStore
+	t.Cleanup(func() { kubeletRenewalProvider, renewalStore = oldProvider, oldStore })
+	renewalStore = newCredentialStore(5 * time.Minute)
+
+	kubeletRenewalProvider = func() AuthProvider { return nil }
+	assert.Nil(t, RenewFromKubelet(ref), "provider not configured")
+
+	want := &PassKeyChain{Username: "fake-kubelet-user", Password: "fake-token"}
+	kubeletRenewalProvider = func() AuthProvider { return &mockProvider{creds: want} }
+	assert.Equal(t, want, RenewFromKubelet(ref))
+	assert.Nil(t, renewalStore.Get(ref), "a CRI mount's renewal stays out of the store")
+}

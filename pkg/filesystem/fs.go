@@ -501,11 +501,11 @@ func (fs *Filesystem) Mount(ctx context.Context, snapshotID string, labels map[s
 			daemonconfig.CacheDir:  cacheDir,
 		}
 		cfg := deepcopy.Copy(*fsManager.DaemonConfig).(daemonconfig.DaemonConfig)
-		credSource, err := daemonconfig.SupplementDaemonConfig(cfg, imageID, rafsKey, false, labels, params)
+		credOrigin, err := daemonconfig.SupplementDaemonConfig(cfg, imageID, rafsKey, false, labels, params)
 		if err != nil {
 			return errors.Wrap(err, "supplement configuration")
 		}
-		rafs.SetCredentialSource(string(credSource))
+		rafs.SetCredentialOrigin(string(credOrigin.Source), credOrigin.Username)
 
 		// Inject the UID/GID mapping so nydusd applies VFS-layer remapping.
 		if idMapping != nil && fsDriver == config.FsDriverFusedev {
