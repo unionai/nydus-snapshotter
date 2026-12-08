@@ -31,8 +31,15 @@ func Start(ctx context.Context, cfg *config.SnapshotterConfig) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// NewSnapshotter starts credential renewal, whose first pass over
-	// recovered mounts needs the kubelet provider in place.
+	// NewSnapshotter starts credential renewal in the background. Its first
+	// pass over recovered mounts uses these providers, so they are set up
+	// before it starts.
+	if cfg.RemoteConfig.AuthConfig.EnableKubeconfigKeychain {
+		if err := auth.InitKubeSecretListener(ctx, cfg.RemoteConfig.AuthConfig.KubeconfigPath); err != nil {
+			return err
+		}
+	}
+
 	if cfg.RemoteConfig.AuthConfig.EnableKubeletCredentialProviders {
 		if err := auth.InitKubeletProvider(
 			cfg.RemoteConfig.AuthConfig.CredentialProviderConfig,
@@ -54,12 +61,6 @@ func Start(ctx context.Context, cfg *config.SnapshotterConfig) error {
 		ListeningSocketGID:  cfg.GID,
 		EnableCRIKeychain:   cfg.RemoteConfig.AuthConfig.EnableCRIKeychain,
 		ImageServiceAddress: cfg.RemoteConfig.AuthConfig.ImageServiceAddress,
-	}
-
-	if cfg.RemoteConfig.AuthConfig.EnableKubeconfigKeychain {
-		if err := auth.InitKubeSecretListener(ctx, cfg.RemoteConfig.AuthConfig.KubeconfigPath); err != nil {
-			return err
-		}
 	}
 
 	return Serve(ctx, rs, opt, stopSignal)
