@@ -502,7 +502,7 @@ func TestGetRegistryKeyChainFromProviders(t *testing.T) {
 				renewalStore = nil
 			}
 
-			got := getRegistryKeyChainFromProviders(ref, nil, tt.providers)
+			got, _ := getRegistryKeyChainFromProviders(ref, nil, tt.providers)
 			require.NotNil(t, got)
 			assert.Equal(t, tt.wantUser, got.Username)
 

@@ -15,6 +15,7 @@ import (
 	"github.com/containerd/nydus-snapshotter/pkg/auth"
 	"github.com/containerd/nydus-snapshotter/pkg/daemon/types"
 	mgr "github.com/containerd/nydus-snapshotter/pkg/manager"
+	"github.com/containerd/nydus-snapshotter/pkg/rafs"
 )
 
 // startCredentialRenewal initializes the credential store, runs an initial
@@ -44,6 +45,19 @@ func credentialRenewalLoop(ctx context.Context, interval time.Duration, managers
 	}
 }
 
+// Indirections over the auth package so tests can stand in for the
+// renewable providers.
+var (
+	getStoredCredential = auth.GetStoredCredential
+	renewCredential     = auth.RenewCredential
+)
+
+// authUpdater pushes a renewed credential to the daemon serving a mount.
+type authUpdater interface {
+	ID() string
+	UpdateAuthConfig(snapshotID string, kc *auth.PassKeyChain) error
+}
+
 // reconcileCredentials reconciles the credential store against the live RAFS
 // instances by walking managers -> daemons -> rafs, and renews all entries
 // that should be active. Stale store entries (refs no longer backed by a
@@ -53,6 +67,13 @@ func credentialRenewalLoop(ctx context.Context, interval time.Duration, managers
 // - entry not in store, live in RAFS: add + hot-reload (fusedev only)
 // - entry not in store, not live in RAFS: nothing
 // - entry in store, not live in RAFS: evict
+//
+// Only a mount whose credential came from a renewable provider counts as
+// live. The renewable providers may answer for a host with a different
+// identity than the one a mount was set up with, so pushing their answer to
+// a mount that got its credential from labels or the CRI request can take
+// away its access to the image. A record written before the source was
+// tracked is skipped for the same reason.
 func reconcileCredentials(ctx context.Context, managers []*mgr.Manager) {
 	live := make(map[string]struct{})
 
@@ -61,28 +82,39 @@ func reconcileCredentials(ctx context.Context, managers []*mgr.Manager) {
 			if d.State() != types.DaemonStateRunning {
 				continue
 			}
-
-			for _, r := range d.RafsCache.List() {
-				if r.ImageID == "" {
-					continue
-				}
-
-				live[r.ImageID] = struct{}{}
-
-				old := auth.GetStoredCredential(r.ImageID)
-				log.L.WithField("ref", r.ImageID).Debug("renewing credential entry")
-				kc := auth.RenewCredential(r.ImageID)
-				if kc == nil || (old != nil && old.ToBase64() == kc.ToBase64()) {
-					continue
-				}
-
-				if err := d.UpdateAuthConfig(r.SnapshotID, kc); err != nil {
-					log.G(ctx).WithError(err).WithField("daemon", d.ID()).
-						Warn("failed to hot-reload auth config")
-				}
-			}
+			renewDaemonCredentials(ctx, d, d.RafsCache.List(), live)
 		}
 	}
 
 	auth.EvictStaleCredentials(live)
+}
+
+// renewDaemonCredentials renews the credentials of one daemon's RAFS
+// instances, pushes the ones that changed, and adds each renewed ref to live.
+func renewDaemonCredentials(ctx context.Context, d authUpdater, instances map[string]*rafs.Rafs, live map[string]struct{}) {
+	for _, r := range instances {
+		if r.ImageID == "" {
+			continue
+		}
+
+		logger := log.G(ctx).WithField("ref", r.ImageID).WithField("snapshot", r.SnapshotID)
+		if !auth.CredentialSource(r.CredentialSource).Renewable() {
+			logger.WithField("source", r.CredentialSource).Debug("skipping credential renewal for non-renewable source")
+			continue
+		}
+
+		live[r.ImageID] = struct{}{}
+
+		old := getStoredCredential(r.ImageID)
+		logger.Debug("renewing credential entry")
+		kc := renewCredential(r.ImageID)
+		if kc == nil || (old != nil && old.ToBase64() == kc.ToBase64()) {
+			continue
+		}
+
+		if err := d.UpdateAuthConfig(r.SnapshotID, kc); err != nil {
+			logger.WithError(err).WithField("daemon", d.ID()).
+				Warn("failed to hot-reload auth config")
+		}
+	}
 }

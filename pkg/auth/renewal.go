@@ -47,7 +47,7 @@ func GetStoredCredential(ref string) *PassKeyChain {
 // deleted with it when the entry is evicted.
 func RenewCredential(ref string) *PassKeyChain {
 	stored := GetStoredCredential(ref)
-	kc, err := fetchFromProviders(
+	kc, _, err := fetchFromProviders(
 		&AuthRequest{Ref: ref, ValidUntil: time.Now().Add(renewalStore.renewInterval)},
 		renewableProviders(),
 	)

@@ -93,11 +93,18 @@ var buildProviders = func() []AuthProvider {
 // When a renewable provider returns credentials and the renewal store is
 // enabled, the credentials are cached for periodic renewal.
 func GetRegistryKeyChain(ref string, labels map[string]string) *PassKeyChain {
+	kc, _ := GetRegistryKeyChainWithSource(ref, labels)
+	return kc
+}
+
+// GetRegistryKeyChainWithSource is GetRegistryKeyChain that also reports
+// which kind of provider supplied the credential.
+func GetRegistryKeyChainWithSource(ref string, labels map[string]string) (*PassKeyChain, CredentialSource) {
 	return getRegistryKeyChainFromProviders(ref, labels, buildProviders())
 }
 
 // getRegistryKeyChainFromProviders is the testable core of GetRegistryKeyChain.
-func getRegistryKeyChainFromProviders(ref string, labels map[string]string, providers []AuthProvider) *PassKeyChain {
+func getRegistryKeyChainFromProviders(ref string, labels map[string]string, providers []AuthProvider) (*PassKeyChain, CredentialSource) {
 	logger := log.L.WithField("ref", ref)
 
 	authReq := &AuthRequest{Ref: ref, Labels: labels}
@@ -105,26 +112,28 @@ func getRegistryKeyChainFromProviders(ref string, labels map[string]string, prov
 	if renewalStore != nil {
 		if kc := renewalStore.Get(ref); kc != nil {
 			logger.Debug("serving credentials from renewal store")
-			return kc
+			// Only renewable providers fill the store.
+			return kc, CredentialSourceRenewable
 		}
 		// If not available, request credentials valid until the next renewal tick.
 		authReq.ValidUntil = time.Now().Add(renewalStore.renewInterval)
 	}
-	kc, err := fetchFromProviders(authReq, providers)
+	kc, provider, err := fetchFromProviders(authReq, providers)
 	if err != nil {
 		// On the pull path a miss is a real problem: the image is being
 		// fetched right now and no provider could authenticate it.
 		logger.WithError(err).Warn("Could not get registry credentials.")
 	}
-	return kc
+	return kc, sourceOf(provider)
 }
 
 // fetchFromProviders walks providers in order and returns credentials from the
 // first one that succeeds. If the winning provider is renewable and the renewal
 // store is active, the credentials are cached for periodic renewal. When no
 // provider returns credentials, the joined provider errors are returned so the
-// caller can decide how loudly to report the miss.
-func fetchFromProviders(req *AuthRequest, providers []AuthProvider) (*PassKeyChain, error) {
+// caller can decide how loudly to report the miss. The provider that supplied
+// the credentials is returned with them, or nil on a miss.
+func fetchFromProviders(req *AuthRequest, providers []AuthProvider) (*PassKeyChain, AuthProvider, error) {
 	logger := log.L.WithField("ref", req.Ref)
 
 	var errs []error
@@ -142,11 +151,11 @@ func fetchFromProviders(req *AuthRequest, providers []AuthProvider) (*PassKeyCha
 					renewalStore.Add(req.Ref, kc)
 				}
 			}
-			return kc, nil
+			return kc, provider, nil
 		}
 	}
 
-	return nil, stderrors.Join(errs...)
+	return nil, nil, stderrors.Join(errs...)
 }
 
 func GetKeyChainByRef(ref string, labels map[string]string) (*PassKeyChain, error) {

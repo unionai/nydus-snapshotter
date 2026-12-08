@@ -306,3 +306,52 @@ func listRafsInstances(t *testing.T, db *Database) map[string]rafs.Rafs {
 
 	return instances
 }
+
+// The credential source decides whether the renewal loop may replace a
+// mount's credential, so it has to survive a snapshotter restart. A record
+// written before the field existed must load with it empty.
+func TestRafsCredentialSourceRoundTrip(t *testing.T) {
+	rootDir := t.TempDir()
+	ctx := context.TODO()
+
+	db, err := NewDatabase(rootDir)
+	require.NoError(t, err)
+
+	sources := map[string]string{
+		"snap-cri":       "cri",
+		"snap-labels":    "labels",
+		"snap-renewable": "renewable",
+		"snap-none":      "none",
+	}
+	for id, source := range sources {
+		require.NoError(t, db.AddRafsInstance(ctx, &rafs.Rafs{
+			SnapshotID:       id,
+			ImageID:          "registry.example.com/team/app:v1",
+			CredentialSource: source,
+		}))
+	}
+	// A record in the shape written before the source was tracked.
+	require.NoError(t, db.db.Update(func(tx *bolt.Tx) error {
+		return putObject(getInstancesBucket(tx), "snap-legacy", map[string]any{
+			"SnapshotID": "snap-legacy",
+			"ImageID":    "registry.example.com/team/app:v1",
+		})
+	}))
+	require.NoError(t, db.Close())
+
+	db, err = NewDatabase(rootDir)
+	require.NoError(t, err)
+	defer db.Close()
+
+	got := make(map[string]string)
+	require.NoError(t, db.WalkRafsInstances(ctx, func(r *rafs.Rafs) error {
+		got[r.SnapshotID] = r.CredentialSource
+		return nil
+	}))
+
+	want := map[string]string{"snap-legacy": ""}
+	for id, source := range sources {
+		want[id] = source
+	}
+	assert.Equal(t, want, got)
+}

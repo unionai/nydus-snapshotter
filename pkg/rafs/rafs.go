@@ -122,6 +122,10 @@ type Rafs struct {
 	// 2. Absolute path to each rafs instance root directory.
 	Mountpoint  string
 	Annotations map[string]string
+	// CredentialSource is the auth.CredentialSource of the registry
+	// credential the mount was set up with. Records written before it was
+	// tracked leave it empty.
+	CredentialSource string
 }
 
 func NewRafs(snapshotID, imageID, fsDriver string) (*Rafs, error) {
@@ -162,6 +166,15 @@ func (r *Rafs) UpdateUnderlyingFiles(files []string, daemonCache *Cache) {
 	if daemonCache != nil {
 		daemonCache.Unlock()
 	}
+	RafsGlobalCache.Unlock()
+}
+
+// SetCredentialSource records where the mount's registry credential came
+// from. It takes the global cache lock because the instance is already
+// registered there and List() reads every field.
+func (r *Rafs) SetCredentialSource(source string) {
+	RafsGlobalCache.Lock()
+	r.CredentialSource = source
 	RafsGlobalCache.Unlock()
 }
 
