@@ -259,6 +259,31 @@ func (m *Manager) GetByDaemonID(id string) *daemon.Daemon {
 	return m.daemonCache.GetByDaemonID(id, nil)
 }
 
+// LoadStoredDaemon rebuilds the daemon with the given ID from its record in
+// the store, without adding it to the manager. It returns ErrNotFound when
+// there is no record.
+func (m *Manager) LoadStoredDaemon(ctx context.Context, id string) (*daemon.Daemon, error) {
+	var state *daemon.ConfigState
+	if err := m.store.WalkDaemons(ctx, func(s *daemon.ConfigState) error {
+		if s.ID == id {
+			state = s
+		}
+		return nil
+	}); err != nil {
+		return nil, errors.Wrapf(err, "walk daemons to load %s", id)
+	}
+	if state == nil {
+		return nil, errors.Wrapf(errdefs.ErrNotFound, "daemon %s", id)
+	}
+
+	d, err := daemon.NewDaemon()
+	if err != nil {
+		return nil, err
+	}
+	d.States = *state
+	return d, nil
+}
+
 func (m *Manager) ListDaemons() []*daemon.Daemon {
 	return m.daemonCache.List()
 }

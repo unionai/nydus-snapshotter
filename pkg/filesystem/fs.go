@@ -399,12 +399,9 @@ func (fs *Filesystem) Mount(ctx context.Context, snapshotID string, labels map[s
 	rafs := racache.RafsGlobalCache.Get(rafsKey)
 	if rafs != nil && fs.isUnservedRafs(rafs) {
 		// Recovery skips a daemon whose configuration cannot be loaded but still
-		// caches its RAFS instances, so no daemon serves this one. Drop it and
-		// mount the snapshot again with a new daemon.
-		log.L.Warnf("RAFS instance %s belongs to daemon %s, which is not managed; mounting it with a new daemon",
-			rafsKey, rafs.DaemonID)
-		if err := fs.umountRafsInstance(rafs); err != nil {
-			return errors.Wrapf(err, "drop unserved RAFS instance %s", rafsKey)
+		// caches its RAFS instances, so no managed daemon serves this one.
+		if err := fs.retireUnservedRafs(ctx, rafs); err != nil {
+			return err
 		}
 		rafs = nil
 	}
@@ -1098,6 +1095,44 @@ func (fs *Filesystem) isUnservedRafs(rafs *racache.Rafs) bool {
 		return err != nil
 	}
 	return false
+}
+
+// retireUnservedRafs prepares an unserved RAFS instance to be mounted again by
+// a new daemon. If the instance's daemon still answers on its API socket, the
+// instance is kept and an error names that daemon: mounting over it would leave
+// a live nydusd that nothing manages. If the daemon is dead, its mountpoint and
+// socket are cleared as on a daemon restart, and the instance is dropped from
+// the cache and the store. The daemon's own record is kept.
+func (fs *Filesystem) retireUnservedRafs(ctx context.Context, rafs *racache.Rafs) error {
+	fsManager, err := fs.getManager(rafs.GetFsDriver())
+	if err != nil {
+		return errors.Wrapf(err, "get manager for RAFS instance %s", rafs.SnapshotID)
+	}
+
+	if rafs.DaemonID != "" {
+		d, err := fsManager.LoadStoredDaemon(ctx, rafs.DaemonID)
+		if err != nil && !errdefs.IsNotFound(err) {
+			return errors.Wrapf(err, "load daemon %s of RAFS instance %s", rafs.DaemonID, rafs.SnapshotID)
+		}
+		if err == nil {
+			if state, err := d.GetState(); err == nil {
+				return errors.Errorf("snapshot %s is served by nydusd daemon %s (pid %d, state %s, mountpoint %s), "+
+					"which the snapshotter does not manage because its configuration could not be loaded at recovery",
+					rafs.SnapshotID, d.ID(), d.Pid(), state, d.HostMountpoint())
+			}
+			if d.States.FsDriver == config.FsDriverFscache {
+				d.RafsCache.Add(rafs)
+			}
+			d.ClearVestige()
+		}
+	}
+
+	log.L.Warnf("RAFS instance %s belongs to daemon %s, which is not running; mounting it with a new daemon",
+		rafs.SnapshotID, rafs.DaemonID)
+	if err := fs.umountRafsInstance(rafs); err != nil {
+		return errors.Wrapf(err, "drop unserved RAFS instance %s", rafs.SnapshotID)
+	}
+	return nil
 }
 
 func (fs *Filesystem) GetDaemonByID(id string) (*daemon.Daemon, error) {

@@ -8,76 +8,125 @@ package filesystem
 
 import (
 	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	snpkg "github.com/containerd/containerd/v2/pkg/snapshotters"
 	"github.com/stretchr/testify/require"
 
 	"github.com/containerd/nydus-snapshotter/config"
+	"github.com/containerd/nydus-snapshotter/config/daemonconfig"
+	"github.com/containerd/nydus-snapshotter/pkg/cache"
 	"github.com/containerd/nydus-snapshotter/pkg/daemon"
+	"github.com/containerd/nydus-snapshotter/pkg/daemon/types"
 	"github.com/containerd/nydus-snapshotter/pkg/manager"
 	racache "github.com/containerd/nydus-snapshotter/pkg/rafs"
+	"github.com/containerd/nydus-snapshotter/pkg/signature"
 	"github.com/containerd/nydus-snapshotter/pkg/store"
 )
 
-// Recovery skips a daemon whose configuration cannot be loaded, keeps its
-// record, and still caches its RAFS instances. Mounting such a snapshot again
-// must not return early as if a daemon served it: the stale instance is
-// dropped and the mount goes on to set up a new daemon.
-func TestMountReplacesRafsOfSkippedDaemon(t *testing.T) {
-	rootDir := t.TempDir()
+const (
+	unservedSnapshotID = "skipped-snapshot"
+	unservedImageRef   = "registry.example.com/app:latest"
+)
+
+type unservedFixture struct {
+	db *store.Database
+	m  *manager.Manager
+	fs *Filesystem
+	d  *daemon.Daemon
+}
+
+// newUnservedFixture records a dedicated fusedev daemon whose config.json is
+// missing and the RAFS instance it served, then runs recovery, which skips the
+// daemon but caches the instance. setupSocket runs after the daemon's socket
+// directory exists and before recovery.
+func newUnservedFixture(t *testing.T, setupSocket func(sock string)) *unservedFixture {
+	// Not t.TempDir: its path can exceed the unix socket path limit.
+	rootDir, err := os.MkdirTemp("", "nydus-unserved")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(rootDir) })
+
 	require.NoError(t, config.ProcessConfigurations(&config.SnapshotterConfig{
-		Root:         rootDir,
-		DaemonMode:   string(config.DaemonModeDedicated),
-		DaemonConfig: config.DaemonConfig{FsDriver: config.FsDriverFusedev},
+		Root:          rootDir,
+		DaemonMode:    string(config.DaemonModeDedicated),
+		DaemonConfig:  config.DaemonConfig{FsDriver: config.FsDriverFusedev},
+		LoggingConfig: config.LoggingConfig{LogDir: filepath.Join(rootDir, "logs")},
 	}))
 
 	db, err := store.NewDatabase(rootDir)
 	require.NoError(t, err)
+	fuseTemplate := &daemonconfig.FuseDaemonConfig{Device: &daemonconfig.DeviceConfig{}}
+	fuseTemplate.Device.Backend.BackendType = "registry"
+	var template daemonconfig.DaemonConfig = fuseTemplate
 	m, err := manager.NewManager(manager.Opt{
-		Database: db,
-		RootDir:  rootDir,
-		FsDriver: config.FsDriverFusedev,
+		Database:     db,
+		RootDir:      rootDir,
+		FsDriver:     config.FsDriverFusedev,
+		DaemonConfig: &template,
 	})
 	require.NoError(t, err)
 
-	// A daemon record whose config.json is missing, serving one snapshot.
+	oldMountpoint := filepath.Join(rootDir, "old-mnt")
+	require.NoError(t, os.MkdirAll(oldMountpoint, 0755))
 	d, err := daemon.NewDaemon(
-		daemon.WithSocketDir(rootDir),
-		daemon.WithConfigDir(rootDir),
-		daemon.WithLogDir(rootDir),
+		daemon.WithSocketDir(filepath.Join(rootDir, "socket")),
+		daemon.WithConfigDir(filepath.Join(rootDir, "config")),
+		daemon.WithLogDir(filepath.Join(rootDir, "logs")),
 		daemon.WithFsDriver(config.FsDriverFusedev),
 		daemon.WithDaemonMode(config.DaemonModeDedicated),
+		daemon.WithMountpoint(oldMountpoint),
 	)
 	require.NoError(t, err)
 	require.NoError(t, m.AddDaemon(d))
-	const snapshotID = "skipped-snapshot"
 	require.NoError(t, m.AddRafsInstance(&racache.Rafs{
-		SnapshotID: snapshotID,
+		SnapshotID: unservedSnapshotID,
 		DaemonID:   d.ID(),
 		FsDriver:   config.FsDriverFusedev,
-		ImageID:    "registry.example.com/app:latest",
+		ImageID:    unservedImageRef,
+		Mountpoint: oldMountpoint,
 	}))
-	t.Cleanup(func() { racache.RafsGlobalCache.Remove(snapshotID) })
+	t.Cleanup(func() { racache.RafsGlobalCache.Remove(unservedSnapshotID) })
+
+	require.NoError(t, os.MkdirAll(filepath.Dir(d.GetAPISock()), 0755))
+	setupSocket(d.GetAPISock())
 
 	recovering := map[string]*daemon.Daemon{}
 	live := map[string]*daemon.Daemon{}
 	require.NoError(t, m.Recover(context.Background(), &recovering, &live))
 	require.Nil(t, m.GetByDaemonID(d.ID()))
-	require.NotNil(t, racache.RafsGlobalCache.Get(snapshotID))
+	require.NotNil(t, racache.RafsGlobalCache.Get(unservedSnapshotID))
 
-	fs := &Filesystem{enabledManagers: map[string]*manager.Manager{config.FsDriverFusedev: m}}
-	labels := map[string]string{snpkg.TargetRefLabel: "registry.example.com/app:latest"}
-	err = fs.Mount(context.Background(), snapshotID, labels, nil)
-
-	// The mount went on to set up a new instance, which stops here because the
-	// test has no bootstrap; a failed mount cleans up the new instance.
-	require.ErrorContains(t, err, "find bootstrap file")
-	require.Nil(t, racache.RafsGlobalCache.Get(snapshotID))
-
-	ds, err := store.NewDaemonRafsStore(db)
+	cacheMgr, err := cache.NewManager(cache.Opt{CacheDir: filepath.Join(rootDir, "cache"), Database: db})
 	require.NoError(t, err)
-	var daemonIDs, snapshotIDs []string
+	verifier, err := signature.NewVerifier("", false)
+	require.NoError(t, err)
+
+	return &unservedFixture{
+		db: db,
+		m:  m,
+		fs: &Filesystem{
+			enabledManagers: map[string]*manager.Manager{config.FsDriverFusedev: m},
+			cacheMgr:        cacheMgr,
+			verifier:        verifier,
+		},
+		d: d,
+	}
+}
+
+func (f *unservedFixture) mount() error {
+	labels := map[string]string{snpkg.TargetRefLabel: unservedImageRef}
+	return f.fs.Mount(context.Background(), unservedSnapshotID, labels, nil)
+}
+
+func (f *unservedFixture) stored(t *testing.T) (daemonIDs, snapshotIDs []string) {
+	ds, err := store.NewDaemonRafsStore(f.db)
+	require.NoError(t, err)
 	require.NoError(t, ds.WalkDaemons(context.Background(), func(s *daemon.ConfigState) error {
 		daemonIDs = append(daemonIDs, s.ID)
 		return nil
@@ -86,8 +135,68 @@ func TestMountReplacesRafsOfSkippedDaemon(t *testing.T) {
 		snapshotIDs = append(snapshotIDs, r.SnapshotID)
 		return nil
 	}))
-	// The skipped daemon's record is kept; its stale RAFS record is gone, so a
-	// successful mount could persist the new instance under the same ID.
-	require.Equal(t, []string{d.ID()}, daemonIDs)
-	require.Empty(t, snapshotIDs)
+	return daemonIDs, snapshotIDs
+}
+
+// A skipped daemon that died left a stale socket behind. Mounting its snapshot
+// again clears the socket, drops the stale instance and mounts the snapshot
+// with a new daemon. The test has no nydusd binary, so the mount gets as far as
+// creating the new daemon, its mountpoint and its config, and fails to start it.
+func TestMountReplacesRafsOfDeadSkippedDaemon(t *testing.T) {
+	f := newUnservedFixture(t, func(sock string) {
+		l, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+		require.NoError(t, err)
+		l.SetUnlinkOnClose(false)
+		require.NoError(t, l.Close())
+	})
+
+	bootstrap := filepath.Join(config.GetSnapshotsRootDir(), unservedSnapshotID, "fs", "image", "image.boot")
+	require.NoError(t, os.MkdirAll(filepath.Dir(bootstrap), 0755))
+	require.NoError(t, writeFakeV5Bootstrap(bootstrap))
+
+	// Mount does not return the error from starting nydusd (that predates
+	// this test), so check the state it left instead of its result.
+	_ = f.mount()
+
+	require.NoFileExists(t, f.d.GetAPISock(), "the dead daemon's socket should be cleared")
+	require.DirExists(t, filepath.Join(config.GetSnapshotsRootDir(), unservedSnapshotID, "mnt"),
+		"the new daemon's mountpoint should be set up")
+
+	instance := racache.RafsGlobalCache.Get(unservedSnapshotID)
+	require.NotNil(t, instance)
+	require.NotEqual(t, f.d.ID(), instance.DaemonID, "the snapshot should be assigned to a new daemon")
+	newDaemon := f.m.GetByDaemonID(instance.DaemonID)
+	require.NotNil(t, newDaemon)
+	require.FileExists(t, newDaemon.ConfigFile(""), "the new daemon's config should be written")
+
+	daemonIDs, _ := f.stored(t)
+	require.ElementsMatch(t, []string{f.d.ID(), newDaemon.ID()}, daemonIDs,
+		"the skipped daemon's record is kept beside the new one")
+}
+
+// A skipped daemon that still answers on its socket keeps its instance, and
+// the mount fails with an error that names it.
+func TestMountRefusesRafsOfLiveSkippedDaemon(t *testing.T) {
+	f := newUnservedFixture(t, func(sock string) {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(types.DaemonInfo{ID: "live", State: types.DaemonStateRunning})
+		}))
+		l, err := net.Listen("unix", sock)
+		require.NoError(t, err)
+		srv.Listener = l
+		srv.Start()
+		t.Cleanup(srv.Close)
+	})
+
+	err := f.mount()
+
+	require.ErrorContains(t, err, f.d.ID())
+	require.ErrorContains(t, err, "does not manage")
+	require.FileExists(t, f.d.GetAPISock())
+	require.NotNil(t, racache.RafsGlobalCache.Get(unservedSnapshotID))
+
+	daemonIDs, snapshotIDs := f.stored(t)
+	require.Equal(t, []string{f.d.ID()}, daemonIDs)
+	require.Equal(t, []string{unservedSnapshotID}, snapshotIDs)
 }
