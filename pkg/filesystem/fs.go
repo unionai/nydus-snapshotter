@@ -14,10 +14,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/core/snapshots/storage"
@@ -1098,11 +1101,16 @@ func (fs *Filesystem) isUnservedRafs(rafs *racache.Rafs) bool {
 }
 
 // retireUnservedRafs prepares an unserved RAFS instance to be mounted again by
-// a new daemon. If the instance's daemon still answers on its API socket, the
-// instance is kept and an error names that daemon: mounting over it would leave
-// a live nydusd that nothing manages. If the daemon is dead, its mountpoint and
-// socket are cleared as on a daemon restart, and the instance is dropped from
-// the cache and the store. The daemon's own record is kept.
+// a new daemon. If the API socket of the instance's dedicated daemon still
+// accepts connections, or its state can't be determined, the instance is kept
+// and an error names that daemon: mounting over a live nydusd would leave it
+// running with nothing managing it. If the daemon is gone, its mountpoint and
+// socket are cleared as on a daemon restart, a disconnected FUSE mount left at
+// the instance's mountpoint is detached, and the instance is dropped from the
+// cache and the store. The daemon's own record is kept.
+//
+// A shared daemon's mountpoint and socket may already belong to the shared
+// daemon started in its place, so they are left alone.
 func (fs *Filesystem) retireUnservedRafs(ctx context.Context, rafs *racache.Rafs) error {
 	fsManager, err := fs.getManager(rafs.GetFsDriver())
 	if err != nil {
@@ -1114,17 +1122,23 @@ func (fs *Filesystem) retireUnservedRafs(ctx context.Context, rafs *racache.Rafs
 		if err != nil && !errdefs.IsNotFound(err) {
 			return errors.Wrapf(err, "load daemon %s of RAFS instance %s", rafs.DaemonID, rafs.SnapshotID)
 		}
-		if err == nil {
-			if state, err := d.GetState(); err == nil {
-				return errors.Errorf("snapshot %s is served by nydusd daemon %s (pid %d, state %s, mountpoint %s), "+
-					"which the snapshotter does not manage because its configuration could not be loaded at recovery",
-					rafs.SnapshotID, d.ID(), d.Pid(), state, d.HostMountpoint())
+		if err == nil && !d.IsSharedDaemon() {
+			listening, err := socketAcceptsConnections(d.GetAPISock())
+			if err != nil {
+				return errors.Wrapf(err, "snapshot %s: cannot tell whether nydusd daemon %s (pid %d), "+
+					"which the snapshotter does not manage, is still running", rafs.SnapshotID, d.ID(), d.Pid())
 			}
-			if d.States.FsDriver == config.FsDriverFscache {
-				d.RafsCache.Add(rafs)
+			if listening {
+				return errors.Errorf("snapshot %s is served by nydusd daemon %s (pid %d, socket %s, mountpoint %s), "+
+					"which the snapshotter does not manage because its configuration could not be loaded at recovery",
+					rafs.SnapshotID, d.ID(), d.Pid(), d.GetAPISock(), d.HostMountpoint())
 			}
 			d.ClearVestige()
 		}
+	}
+
+	if err := detachDisconnectedMount(rafs.GetMountpoint()); err != nil {
+		return errors.Wrapf(err, "snapshot %s", rafs.SnapshotID)
 	}
 
 	log.L.Warnf("RAFS instance %s belongs to daemon %s, which is not running; mounting it with a new daemon",
@@ -1132,6 +1146,38 @@ func (fs *Filesystem) retireUnservedRafs(ctx context.Context, rafs *racache.Rafs
 	if err := fs.umountRafsInstance(rafs); err != nil {
 		return errors.Wrapf(err, "drop unserved RAFS instance %s", rafs.SnapshotID)
 	}
+	return nil
+}
+
+// socketAcceptsConnections reports whether a process is listening on the unix
+// socket at path. A missing socket or a refused connection means no process
+// is; any other failure is returned, since it proves neither.
+func socketAcceptsConnections(path string) (bool, error) {
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err == nil {
+		conn.Close()
+		return true, nil
+	}
+	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+		return false, nil
+	}
+	return false, errors.Wrapf(err, "connect to %s", path)
+}
+
+// detachDisconnectedMount lazily detaches the FUSE mount at path if its daemon
+// is gone, which stat reports as ENOTCONN. Mount.Umount can't do this: it
+// stats the path first and gives up on that error.
+func detachDisconnectedMount(path string) error {
+	if path == "" {
+		return nil
+	}
+	if _, err := os.Stat(path); !errors.Is(err, syscall.ENOTCONN) {
+		return nil
+	}
+	if err := syscall.Unmount(path, syscall.MNT_DETACH); err != nil {
+		return errors.Wrapf(err, "detach disconnected mount %s", path)
+	}
+	log.L.Warnf("Detached disconnected mount %s", path)
 	return nil
 }
 

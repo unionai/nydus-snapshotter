@@ -72,7 +72,8 @@ func newUnservedFixture(t *testing.T, setupSocket func(sock string)) *unservedFi
 	})
 	require.NoError(t, err)
 
-	oldMountpoint := filepath.Join(rootDir, "old-mnt")
+	// The mountpoint a dedicated daemon uses, which the replacement reuses.
+	oldMountpoint := filepath.Join(config.GetSnapshotsRootDir(), unservedSnapshotID, "mnt")
 	require.NoError(t, os.MkdirAll(oldMountpoint, 0755))
 	d, err := daemon.NewDaemon(
 		daemon.WithSocketDir(filepath.Join(rootDir, "socket")),
@@ -174,29 +175,39 @@ func TestMountReplacesRafsOfDeadSkippedDaemon(t *testing.T) {
 		"the skipped daemon's record is kept beside the new one")
 }
 
-// A skipped daemon that still answers on its socket keeps its instance, and
-// the mount fails with an error that names it.
+// A skipped daemon whose API socket still accepts connections keeps its
+// instance, and the mount fails with an error that names it, whether the
+// daemon answers its state request or not.
 func TestMountRefusesRafsOfLiveSkippedDaemon(t *testing.T) {
-	f := newUnservedFixture(t, func(sock string) {
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	for name, handler := range map[string]http.HandlerFunc{
+		"answers": func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(types.DaemonInfo{ID: "live", State: types.DaemonStateRunning})
-		}))
-		l, err := net.Listen("unix", sock)
-		require.NoError(t, err)
-		srv.Listener = l
-		srv.Start()
-		t.Cleanup(srv.Close)
-	})
+		},
+		"fails its state request": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newUnservedFixture(t, func(sock string) {
+				srv := httptest.NewUnstartedServer(handler)
+				l, err := net.Listen("unix", sock)
+				require.NoError(t, err)
+				srv.Listener = l
+				srv.Start()
+				t.Cleanup(srv.Close)
+			})
 
-	err := f.mount()
+			err := f.mount()
 
-	require.ErrorContains(t, err, f.d.ID())
-	require.ErrorContains(t, err, "does not manage")
-	require.FileExists(t, f.d.GetAPISock())
-	require.NotNil(t, racache.RafsGlobalCache.Get(unservedSnapshotID))
+			require.ErrorContains(t, err, f.d.ID())
+			require.ErrorContains(t, err, "does not manage")
+			require.FileExists(t, f.d.GetAPISock())
+			require.NotNil(t, racache.RafsGlobalCache.Get(unservedSnapshotID))
 
-	daemonIDs, snapshotIDs := f.stored(t)
-	require.Equal(t, []string{f.d.ID()}, daemonIDs)
-	require.Equal(t, []string{unservedSnapshotID}, snapshotIDs)
+			daemonIDs, snapshotIDs := f.stored(t)
+			require.Equal(t, []string{f.d.ID()}, daemonIDs)
+			require.Equal(t, []string{unservedSnapshotID}, snapshotIDs)
+		})
+	}
 }
