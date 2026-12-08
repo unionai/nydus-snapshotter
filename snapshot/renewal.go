@@ -21,20 +21,23 @@ import (
 	"github.com/containerd/nydus-snapshotter/pkg/rafs"
 )
 
-// startCredentialRenewal initializes the credential store, runs an initial
-// reconciliation, and starts a background goroutine that periodically
+// startCredentialRenewal initializes the credential store and starts a
+// background goroutine that reconciles once right away, then periodically
 // renews credentials and hot-reloads running nydusd daemons.
 func startCredentialRenewal(ctx context.Context, interval time.Duration, managers []*mgr.Manager) {
 	auth.InitCredentialStore(interval)
-	reconcileCredentials(ctx, managers)
 
 	log.G(ctx).WithField("interval", interval).Info("credential renewal initialized")
 	go credentialRenewalLoop(ctx, interval, managers)
 }
 
-// credentialRenewalLoop is the background goroutine that periodically
-// reconciles and renews credentials.
+// credentialRenewalLoop is the background goroutine that reconciles and
+// renews credentials. The first pass runs here rather than at startup
+// because it can wait on credential plugins, and the snapshotter's socket
+// should not wait for them.
 func credentialRenewalLoop(ctx context.Context, interval time.Duration, managers []*mgr.Manager) {
+	reconcileCredentials(ctx, managers)
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 

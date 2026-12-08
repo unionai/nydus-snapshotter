@@ -31,8 +31,8 @@ func Start(ctx context.Context, cfg *config.SnapshotterConfig) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// NewSnapshotter runs the first credential renewal pass over recovered
-	// mounts, which needs the kubelet provider in place.
+	// NewSnapshotter starts credential renewal, whose first pass over
+	// recovered mounts needs the kubelet provider in place.
 	if cfg.RemoteConfig.AuthConfig.EnableKubeletCredentialProviders {
 		if err := auth.InitKubeletProvider(
 			cfg.RemoteConfig.AuthConfig.CredentialProviderConfig,
