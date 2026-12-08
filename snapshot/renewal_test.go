@@ -124,3 +124,25 @@ func TestRenewDaemonCredentialsMixedSources(t *testing.T) {
 
 	assert.Equal(t, []pushedAuth{{snapshotID: "snap-renewable", username: "fake-new-user"}}, d.pushed)
 }
+
+// Two mounts of one ref can have different sources. Only the renewable one is
+// pushed, and it alone keeps the ref's store entry live.
+func TestRenewDaemonCredentialsSharedRef(t *testing.T) {
+	const ref = "registry.example.com/team/app:v1"
+	stubRenewal(t, nil, &auth.PassKeyChain{Username: "fake-new-user", Password: "fake-new-pass"})
+
+	// Map iteration order is random; repeat so both orders are exercised.
+	for i := 0; i < 20; i++ {
+		d := &fakeDaemon{}
+		live := make(map[string]struct{})
+		instances := map[string]*rafs.Rafs{
+			"snap-cri":       {SnapshotID: "snap-cri", ImageID: ref, CredentialSource: string(auth.CredentialSourceCRI)},
+			"snap-renewable": {SnapshotID: "snap-renewable", ImageID: ref, CredentialSource: string(auth.CredentialSourceRenewable)},
+		}
+
+		renewDaemonCredentials(t.Context(), d, instances, live)
+
+		assert.Equal(t, []pushedAuth{{snapshotID: "snap-renewable", username: "fake-new-user"}}, d.pushed)
+		assert.Contains(t, live, ref)
+	}
+}
