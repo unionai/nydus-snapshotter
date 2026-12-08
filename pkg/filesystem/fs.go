@@ -608,8 +608,9 @@ func (fs *Filesystem) getSnapshotMutex(snapshotID string) *sync.Mutex {
 // Note: Mutexes are never removed from metadataMutexMap, which could cause
 // memory growth over time. This is acceptable because each mutex is small
 // (~96 bytes) and the number of unique metadata paths is bounded by the
-// number of unique images. This matches the existing pattern used by
-// snapshotMutexMap.
+// number of snapshot IDs seen since the snapshotter started; an image that is
+// removed and pulled again adds a new one. This matches the existing pattern
+// used by snapshotMutexMap.
 func (fs *Filesystem) getMetadataMutex(metadataPath string) *sync.Mutex {
 	mu, _ := fs.metadataMutexMap.LoadOrStore(metadataPath, &sync.Mutex{})
 	return mu.(*sync.Mutex)

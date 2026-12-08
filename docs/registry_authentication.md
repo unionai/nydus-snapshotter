@@ -242,7 +242,7 @@ When credential renewal is enabled, the following Prometheus metrics are exporte
 
 | Metric | Type | Description |
 |---|---|---|
-| `snapshotter_credential_renewals_total` | Counter | Renewal attempts, labeled by `image_ref` and `result` (`success` or `failure`) |
+| `snapshotter_credential_renewals_total` | Counter | Renewal attempts, labeled by `image_ref` and `result` (`success` or `failure`). A failure is counted only for a ref that has a stored credential |
 | `snapshotter_credential_store_entries` | Gauge | Number of credentials tracked per `image_ref` |
 
-A rising `failure` count in `snapshotter_credential_renewals_total` indicates that a provider is failing to renew credentials and warrants investigation before the current tokens expire.
+A rising `failure` count in `snapshotter_credential_renewals_total` indicates that a provider is failing to renew a credential it previously supplied, and warrants investigation before the current tokens expire. A ref that no renewable provider has ever served, such as a public image, has no series. The store starts empty when the snapshotter starts, so a provider that fails from then on produces no `failure` count, only debug logs. A ref's series are deleted when its entry is evicted.
