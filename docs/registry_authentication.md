@@ -223,7 +223,7 @@ When enabled, a background goroutine periodically reconciles the set of active R
 Only providers that support renewal participate: Docker config, kubelet credential providers, and Kubernetes secret-based providers. CRI-based and label-based credentials are not renewed. The kubelet provider being
 expiration aware, it will only renew tokens when they are about to expire.
 
-Each mount records which kind of provider supplied its credential, and that record survives a snapshotter restart. Renewal only updates mounts whose credential came from a renewable provider. A mount that got its credential from labels or the CRI request keeps that credential, because the renewable providers may answer for the same registry with an identity that cannot read the image. Mounts recorded before this tracking existed are not renewed either.
+Each fusedev and fscache mount records which kind of provider supplied its credential, and that record survives a snapshotter restart. Other mount types do not record a source; the renewal loop does not touch them. Renewal only updates mounts whose credential came from a renewable provider. A mount that got its credential from labels or the CRI request keeps that credential, because the renewable providers may answer for the same registry with an identity that cannot read the image. Mounts recorded before this tracking existed are not renewed either.
 
 On a pull, labels and the CRI request are consulted before the credential store, so a pull that brings its own credential always uses it.
 
