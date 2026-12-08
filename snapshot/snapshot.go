@@ -688,12 +688,6 @@ func (o *snapshotter) Remove(ctx context.Context, key string) error {
 		log.L.Infof("[Remove] snapshot with key %s snapshot id %s", key, id)
 	}
 
-	if o.referrerDetectEnabled() {
-		if manifestDigest, ok := info.Labels[snpkg.TargetManifestDigestLabel]; ok {
-			_ = o.referrerMgr.RemoveReferrer(ctx, digest.Digest(manifestDigest))
-		}
-	}
-
 	_, _, err = storage.Remove(ctx, key)
 	if err != nil {
 		return errors.Wrapf(err, "failed to remove key %s", key)
@@ -730,6 +724,14 @@ func (o *snapshotter) Remove(ctx context.Context, key string) error {
 
 	if err = t.Commit(); err != nil {
 		return err
+	}
+
+	// Invalidate only once the removal is committed: a rejected removal must
+	// not evict a referrer the remaining snapshots still rely on.
+	if o.referrerDetectEnabled() {
+		if manifestDigest, ok := info.Labels[snpkg.TargetManifestDigestLabel]; ok {
+			_ = o.referrerMgr.RemoveReferrer(ctx, digest.Digest(manifestDigest))
+		}
 	}
 
 	if o.cleanupQueue != nil {
