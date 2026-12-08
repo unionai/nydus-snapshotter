@@ -1223,40 +1223,62 @@ var (
 	unmount = syscall.Unmount
 )
 
+// pendingStatfs holds the paths whose statfs has not returned yet.
+var pendingStatfs = struct {
+	sync.Mutex
+	paths map[string]struct{}
+}{paths: map[string]struct{}{}}
+
 // fuseMountState reports what is mounted at path, by statfs. FUSE always
 // passes statfs to the daemon, so unlike stat it is never answered from cached
 // attributes, and it fails with ENOTCONN once the daemon is gone. A daemon that
 // has stopped serving requests leaves statfs blocked, so after
 // fuseMountProbeTimeout the check gives up with an error and leaves the blocked
-// call behind.
+// call behind. Until that call returns, later checks of the same path fail at
+// once rather than leave another one blocked.
 func fuseMountState(path string) (fuseMount, error) {
 	if path == "" {
 		return fuseMountAbsent, nil
 	}
+	pendingStatfs.Lock()
+	if _, ok := pendingStatfs.paths[path]; ok {
+		pendingStatfs.Unlock()
+		return fuseMountAbsent, errors.Errorf("an earlier statfs of %s has not returned", path)
+	}
+	pendingStatfs.paths[path] = struct{}{}
+	pendingStatfs.Unlock()
+
 	type result struct {
 		state fuseMount
 		err   error
 	}
-	done := make(chan result, 1)
-	go func() {
+	probe := func() result {
 		var st syscall.Statfs_t
 		if err := statfs(path, &st); err != nil {
 			switch {
 			case errors.Is(err, syscall.ENOTCONN):
-				done <- result{state: fuseMountDisconnected}
+				return result{state: fuseMountDisconnected}
 			case errors.Is(err, syscall.ENOENT):
-				done <- result{state: fuseMountAbsent}
+				return result{state: fuseMountAbsent}
 			default:
-				done <- result{err: errors.Wrapf(err, "statfs %s", path)}
+				return result{err: errors.Wrapf(err, "statfs %s", path)}
 			}
-			return
 		}
 		mounted, err := mount.IsMountpoint(path)
 		if mounted {
-			done <- result{state: fuseMountLive, err: err}
-			return
+			return result{state: fuseMountLive, err: err}
 		}
-		done <- result{state: fuseMountAbsent, err: err}
+		return result{state: fuseMountAbsent, err: err}
+	}
+	done := make(chan result, 1)
+	go func() {
+		r := probe()
+		// Clear the path before the result is read, so the next check of it
+		// doesn't see this one still pending.
+		pendingStatfs.Lock()
+		delete(pendingStatfs.paths, path)
+		pendingStatfs.Unlock()
+		done <- r
 	}()
 	select {
 	case r := <-done:
@@ -1266,7 +1288,8 @@ func fuseMountState(path string) (fuseMount, error) {
 	}
 }
 
-const fuseMountProbeTimeout = time.Second
+// A variable so tests can shorten it.
+var fuseMountProbeTimeout = time.Second
 
 // detachMount lazily detaches the mount at path, so containers still holding
 // files there don't make it fail with EBUSY. A path that is no longer a mount

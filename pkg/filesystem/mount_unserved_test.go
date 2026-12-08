@@ -15,8 +15,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	snpkg "github.com/containerd/containerd/v2/pkg/snapshotters"
 	"github.com/stretchr/testify/require"
@@ -297,4 +299,34 @@ func TestMountDetachesDisconnectedMountOfDeadSkippedDaemon(t *testing.T) {
 	require.Equal(t, []string{mountpoint}, detached)
 	daemonIDs, _ := f.stored(t)
 	require.NotContains(t, daemonIDs, f.d.ID(), "the dead daemon's record should be deleted")
+}
+
+// A statfs that doesn't return times out, and until it returns, another check
+// of the same path fails without calling statfs again.
+func TestFuseMountStateAllowsOneBlockedProbePerPath(t *testing.T) {
+	dir := t.TempDir()
+	origStatfs, origTimeout := statfs, fuseMountProbeTimeout
+	t.Cleanup(func() { statfs, fuseMountProbeTimeout = origStatfs, origTimeout })
+	fuseMountProbeTimeout = 50 * time.Millisecond
+
+	release := make(chan struct{})
+	var calls atomic.Int32
+	statfs = func(path string, st *syscall.Statfs_t) error {
+		calls.Add(1)
+		<-release
+		return origStatfs(path, st)
+	}
+
+	_, err := fuseMountState(dir)
+	require.ErrorContains(t, err, "did not return within")
+	_, err = fuseMountState(dir)
+	require.ErrorContains(t, err, "has not returned")
+	require.Equal(t, int32(1), calls.Load(), "no second statfs while the first is blocked")
+
+	close(release)
+	require.Eventually(t, func() bool {
+		state, err := fuseMountState(dir)
+		return err == nil && state == fuseMountAbsent
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, int32(2), calls.Load())
 }
