@@ -199,6 +199,12 @@ func TestMountRefusesRafsOfLiveSkippedDaemon(t *testing.T) {
 				srv.Start()
 				t.Cleanup(srv.Close)
 			})
+			// A mountpoint under a regular file fails statfs with ENOTDIR,
+			// so the mount fails differently if its mount is checked before
+			// the socket.
+			notDir := filepath.Join(t.TempDir(), "file")
+			require.NoError(t, os.WriteFile(notDir, nil, 0644))
+			racache.RafsGlobalCache.Get(unservedSnapshotID).SetMountpoint(filepath.Join(notDir, "mnt"))
 
 			err := f.mount()
 
