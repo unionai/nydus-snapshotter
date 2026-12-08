@@ -62,7 +62,12 @@ func (manager *Manager) CheckReferrer(ctx context.Context, ref string, manifestD
 		referrer := newReferrer(keyChain, manager.insecure)
 		metaLayer, err := referrer.checkReferrer(ctx, ref, manifestDigest)
 		if err != nil {
-			manager.cacheSet(manifestDigest, noReferrers{})
+			// Cache only a confirmed absence. Any other failure, such as an
+			// auth error, a rate limit or a cancelled request, is retried by
+			// the next check.
+			if errdefs.IsNotFound(err) {
+				manager.cacheSet(manifestDigest, noReferrers{})
+			}
 			return nil, errors.Wrap(err, "check referrer")
 		} else {
 			// FIXME: how to invalidate the LRU cache if referrers update?

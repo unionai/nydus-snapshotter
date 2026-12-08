@@ -15,6 +15,7 @@ import (
 
 	"github.com/containerd/nydus-snapshotter/pkg/auth"
 	"github.com/containerd/nydus-snapshotter/pkg/converter"
+	"github.com/containerd/nydus-snapshotter/pkg/errdefs"
 	"github.com/containerd/nydus-snapshotter/pkg/label"
 	"github.com/containerd/nydus-snapshotter/pkg/remote"
 
@@ -65,7 +66,7 @@ func (r *referrer) checkReferrer(ctx context.Context, ref string, manifestDigest
 			return nil, errors.Wrap(err, "unmarshal referrers index")
 		}
 		if len(index.Manifests) == 0 {
-			return nil, fmt.Errorf("empty referrer list")
+			return nil, fmt.Errorf("empty referrer list: %w", errdefs.ErrNotFound)
 		}
 
 		// Prefer to fetch the last manifest and check if it is a nydus image.
@@ -85,11 +86,11 @@ func (r *referrer) checkReferrer(ctx context.Context, ref string, manifestDigest
 			return nil, errors.Wrap(err, "unmarshal manifest")
 		}
 		if len(manifest.Layers) < 1 {
-			return nil, fmt.Errorf("invalid manifest")
+			return nil, fmt.Errorf("invalid manifest: %w", errdefs.ErrNotFound)
 		}
 		metaLayer := manifest.Layers[len(manifest.Layers)-1]
 		if !label.IsNydusMetaLayer(metaLayer.Annotations) {
-			return nil, fmt.Errorf("invalid nydus manifest")
+			return nil, fmt.Errorf("invalid nydus manifest: %w", errdefs.ErrNotFound)
 		}
 
 		return &metaLayer, nil
