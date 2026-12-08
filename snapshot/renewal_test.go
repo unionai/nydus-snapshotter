@@ -12,10 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/containerd/nydus-snapshotter/pkg/auth"
 	mgr "github.com/containerd/nydus-snapshotter/pkg/manager"
+	"github.com/containerd/nydus-snapshotter/pkg/metrics/data"
 	"github.com/containerd/nydus-snapshotter/pkg/rafs"
 )
 
@@ -282,4 +285,120 @@ func TestReconcileDropsGoneCRIMounts(t *testing.T) {
 	reconcileCredentials(t.Context(), nil)
 
 	assert.Empty(t, criPushed.get("snap-gone"))
+}
+
+// renewalCounts returns the renewal counter values for ref, keyed by result.
+// A missing key means the series does not exist.
+func renewalCounts(t *testing.T, ref string) map[string]float64 {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(data.CredentialRenewals)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+
+	counts := map[string]float64{}
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["image_ref"] == ref {
+				counts[labels["result"]] = m.GetCounter().GetValue()
+			}
+		}
+	}
+	return counts
+}
+
+func criMount(id, ref string) *rafs.Rafs {
+	return &rafs.Rafs{SnapshotID: id, ImageID: ref, CredentialSource: string(auth.CredentialSourceCRI), CredentialUsername: "fake-kubelet-user"}
+}
+
+func TestRenewCRIMountMetrics(t *testing.T) {
+	t.Cleanup(func() { auth.PruneRenewalMetrics(map[string]struct{}{}) })
+	sameUser := &auth.PassKeyChain{Username: "fake-kubelet-user", Password: "fake-token"}
+
+	t.Run("an answer with the recorded username counts as success, changed or not", func(t *testing.T) {
+		const ref = "registry.example.com/team/app:cri-success"
+		stubRenewal(t, nil, nil)
+		stubKubelet(t, sameUser)
+		instances := map[string]*rafs.Rafs{"snap-cri": criMount("snap-cri", ref)}
+
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, instances, newReconcileRound())
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, instances, newReconcileRound())
+
+		assert.Equal(t, map[string]float64{"success": 2}, renewalCounts(t, ref))
+	})
+
+	t.Run("a different username creates no series", func(t *testing.T) {
+		const ref = "registry.example.com/team/app:cri-pull-secret"
+		stubRenewal(t, nil, nil)
+		stubKubelet(t, &auth.PassKeyChain{Username: "fake-someone-else", Password: "fake-token"})
+
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, map[string]*rafs.Rafs{"snap-cri": criMount("snap-cri", ref)}, newReconcileRound())
+
+		assert.Empty(t, renewalCounts(t, ref))
+	})
+
+	t.Run("no answer for a mount never renewed creates no series", func(t *testing.T) {
+		const ref = "registry.example.com/team/app:cri-never-covered"
+		stubRenewal(t, nil, nil)
+		stubKubelet(t, nil)
+
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, map[string]*rafs.Rafs{"snap-cri": criMount("snap-cri", ref)}, newReconcileRound())
+
+		assert.Empty(t, renewalCounts(t, ref))
+	})
+
+	t.Run("no answer after a renewal counts as failure", func(t *testing.T) {
+		const ref = "registry.example.com/team/app:cri-going-stale"
+		stubRenewal(t, nil, nil)
+		current := sameUser
+		renewFromKubelet = func(string) *auth.PassKeyChain { return current }
+		instances := map[string]*rafs.Rafs{"snap-cri": criMount("snap-cri", ref)}
+
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, instances, newReconcileRound())
+		current = nil
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, instances, newReconcileRound())
+
+		assert.Equal(t, map[string]float64{"success": 1, "failure": 1}, renewalCounts(t, ref))
+	})
+}
+
+// A ref's renewal series live as long as any renewable or CRI mount of it.
+func TestRenewalMetricsFollowLastMount(t *testing.T) {
+	const ref = "registry.example.com/team/app:shared-metrics"
+	t.Cleanup(func() { auth.PruneRenewalMetrics(map[string]struct{}{}) })
+	stubRenewal(t, nil, nil)
+	// Stand in for RenewCredential, which counts its own success.
+	renewCredential = func(ref string) *auth.PassKeyChain {
+		auth.CountCRIRenewal(ref, true)
+		return &auth.PassKeyChain{Username: "fake-docker-user", Password: "fake-docker-pass"}
+	}
+	stubKubelet(t, &auth.PassKeyChain{Username: "fake-kubelet-user", Password: "fake-token"})
+
+	renewable := &rafs.Rafs{SnapshotID: "snap-renewable", ImageID: ref, CredentialSource: string(auth.CredentialSourceRenewable)}
+	cri := criMount("snap-cri", ref)
+	tick := func(instances ...*rafs.Rafs) {
+		round := newReconcileRound()
+		m := map[string]*rafs.Rafs{}
+		for _, r := range instances {
+			m[r.SnapshotID] = r
+		}
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, m, round)
+		round.finish()
+	}
+
+	tick(renewable, cri)
+	assert.Equal(t, map[string]float64{"success": 2}, renewalCounts(t, ref))
+
+	tick(cri)
+	assert.Equal(t, map[string]float64{"success": 3}, renewalCounts(t, ref), "kept while the CRI mount remains")
+
+	tick(renewable)
+	assert.Equal(t, map[string]float64{"success": 4}, renewalCounts(t, ref), "kept while the renewable mount remains")
+
+	tick()
+	assert.Empty(t, renewalCounts(t, ref), "deleted with the last mount")
 }

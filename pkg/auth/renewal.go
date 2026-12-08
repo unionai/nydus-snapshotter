@@ -43,8 +43,8 @@ func GetStoredCredential(ref string) *PassKeyChain {
 // store never had the ref — e.g. only non-renewable providers like the CRI
 // keychain are configured, or the image is public — finding nothing is the
 // expected outcome, so the miss is logged at debug level and not counted. A
-// failure series is therefore only created for a ref in the store, and is
-// deleted with it when the entry is evicted.
+// failure series is therefore only created for a ref in the store. A ref's
+// series are deleted by PruneRenewalMetrics once no mount uses the ref.
 func RenewCredential(ref string) *PassKeyChain {
 	stored := GetStoredCredential(ref)
 	kc, _, err := fetchFromProviders(
@@ -52,7 +52,7 @@ func RenewCredential(ref string) *PassKeyChain {
 		renewableProviders(),
 	)
 	if kc != nil {
-		data.CredentialRenewals.WithLabelValues(ref, "success").Inc()
+		countRenewal(ref, true)
 		return kc
 	}
 
@@ -62,7 +62,7 @@ func RenewCredential(ref string) *PassKeyChain {
 	}
 	if stored != nil {
 		logger.Warn("stored credential could not be renewed from any provider")
-		data.CredentialRenewals.WithLabelValues(ref, "failure").Inc()
+		countRenewal(ref, false)
 	} else {
 		logger.Debug("credential renewal returned no credentials from any provider")
 	}
@@ -148,8 +148,6 @@ func (s *credentialStore) Remove(ref string) {
 	log.L.WithField("ref", ref).Debug("removing credential entry from store")
 	delete(s.entries, ref)
 	data.CredentialStoreEntries.DeleteLabelValues(ref)
-	data.CredentialRenewals.DeleteLabelValues(ref, "success")
-	data.CredentialRenewals.DeleteLabelValues(ref, "failure")
 }
 
 // Entries returns a snapshot of all current entries.
@@ -201,4 +199,45 @@ func RenewFromKubelet(ref string) *PassKeyChain {
 		logger.Debug("kubelet credential provider returned no credentials")
 	}
 	return kc
+}
+
+// renewalSeries tracks the refs that have renewal count series, so they can
+// be deleted once no mount uses the ref. A ref can be renewed through the
+// store and through the kubelet provider for CRI mounts at once, so its
+// series cannot follow the store entry's lifetime.
+var renewalSeries = struct {
+	mu   sync.Mutex
+	refs map[string]struct{}
+}{refs: make(map[string]struct{})}
+
+func countRenewal(ref string, success bool) {
+	result := "failure"
+	if success {
+		result = "success"
+	}
+	renewalSeries.mu.Lock()
+	defer renewalSeries.mu.Unlock()
+	renewalSeries.refs[ref] = struct{}{}
+	data.CredentialRenewals.WithLabelValues(ref, result).Inc()
+}
+
+// CountCRIRenewal counts a renewal attempt for a mount whose credential came
+// with the CRI request. The caller decides what counts: see renewCRIMount.
+func CountCRIRenewal(ref string, success bool) {
+	countRenewal(ref, success)
+}
+
+// PruneRenewalMetrics deletes the renewal count series of every ref not in
+// liveRefs, which must hold the refs of all mounts that renewal still serves.
+func PruneRenewalMetrics(liveRefs map[string]struct{}) {
+	renewalSeries.mu.Lock()
+	defer renewalSeries.mu.Unlock()
+	for ref := range renewalSeries.refs {
+		if _, live := liveRefs[ref]; live {
+			continue
+		}
+		data.CredentialRenewals.DeleteLabelValues(ref, "success")
+		data.CredentialRenewals.DeleteLabelValues(ref, "failure")
+		delete(renewalSeries.refs, ref)
+	}
 }

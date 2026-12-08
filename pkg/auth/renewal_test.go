@@ -591,7 +591,7 @@ func TestRenewCredentialMetricSeries(t *testing.T) {
 		}, refSeries(t, ref))
 	})
 
-	t.Run("eviction deletes every series of the ref", func(t *testing.T) {
+	t.Run("eviction and pruning delete every series of the ref", func(t *testing.T) {
 		const ref = "registry.example.com/private/app:evicted"
 		provider := &trackingProvider{}
 		setup(t, provider, time.Millisecond)
@@ -608,6 +608,27 @@ func TestRenewCredentialMetricSeries(t *testing.T) {
 		time.Sleep(time.Millisecond)
 		EvictStaleCredentials(map[string]struct{}{})
 		assert.Nil(t, renewalStore.Get(ref))
+		// The renewal series stay until no mount uses the ref.
+		assert.ElementsMatch(t, []string{
+			"snapshotter_credential_renewals_total/success",
+			"snapshotter_credential_renewals_total/failure",
+		}, refSeries(t, ref))
+
+		PruneRenewalMetrics(map[string]struct{}{})
 		assert.Empty(t, refSeries(t, ref))
 	})
+}
+
+func TestPruneRenewalMetrics(t *testing.T) {
+	const kept = "registry.example.com/private/app:still-mounted"
+	const gone = "registry.example.com/private/app:unmounted"
+	CountCRIRenewal(kept, true)
+	CountCRIRenewal(gone, true)
+	CountCRIRenewal(gone, false)
+	t.Cleanup(func() { PruneRenewalMetrics(map[string]struct{}{}) })
+
+	PruneRenewalMetrics(map[string]struct{}{kept: {}})
+
+	assert.Equal(t, []string{"snapshotter_credential_renewals_total/success"}, refSeries(t, kept))
+	assert.Empty(t, refSeries(t, gone))
 }

@@ -57,6 +57,7 @@ var (
 	getStoredCredential = auth.GetStoredCredential
 	renewCredential     = auth.RenewCredential
 	renewFromKubelet    = auth.RenewFromKubelet
+	countCRIRenewal     = auth.CountCRIRenewal
 )
 
 // criPushed holds, per snapshot, a fingerprint of the last credential pushed
@@ -113,10 +114,29 @@ type reconcileRound struct {
 	live map[string]struct{}
 	// criSeen holds the snapshot IDs of CRI-sourced mounts.
 	criSeen map[string]struct{}
+	// criRefs holds the refs of CRI-sourced mounts.
+	criRefs map[string]struct{}
 }
 
 func newReconcileRound() *reconcileRound {
-	return &reconcileRound{live: make(map[string]struct{}), criSeen: make(map[string]struct{})}
+	return &reconcileRound{
+		live:    make(map[string]struct{}),
+		criSeen: make(map[string]struct{}),
+		criRefs: make(map[string]struct{}),
+	}
+}
+
+// metricRefs returns the refs whose renewal series must be kept: those of
+// every mount renewed through either path.
+func (r *reconcileRound) metricRefs() map[string]struct{} {
+	refs := make(map[string]struct{}, len(r.live)+len(r.criRefs))
+	for ref := range r.live {
+		refs[ref] = struct{}{}
+	}
+	for ref := range r.criRefs {
+		refs[ref] = struct{}{}
+	}
+	return refs
 }
 
 // reconcileCredentials reconciles the credential store against the live RAFS
@@ -149,8 +169,14 @@ func reconcileCredentials(ctx context.Context, managers []*mgr.Manager) {
 		}
 	}
 
-	auth.EvictStaleCredentials(round.live)
-	criPushed.retain(round.criSeen)
+	round.finish()
+}
+
+// finish drops what no mount seen in the round needs any more.
+func (r *reconcileRound) finish() {
+	auth.EvictStaleCredentials(r.live)
+	auth.PruneRenewalMetrics(r.metricRefs())
+	criPushed.retain(r.criSeen)
 }
 
 // renewDaemonCredentials renews the credentials of one daemon's RAFS
@@ -165,6 +191,7 @@ func renewDaemonCredentials(ctx context.Context, d authUpdater, instances map[st
 		source := auth.CredentialSource(r.CredentialSource)
 		if source == auth.CredentialSourceCRI {
 			round.criSeen[r.SnapshotID] = struct{}{}
+			round.criRefs[r.ImageID] = struct{}{}
 			renewCRIMount(ctx, d, r)
 			continue
 		}
@@ -207,14 +234,23 @@ func renewCRIMount(ctx context.Context, d authUpdater, r *rafs.Rafs) {
 		return
 	}
 
+	// Counting follows RenewCredential: a miss is a failure only for a
+	// credential renewed before, which is now going stale. A mount the
+	// plugins never covered, such as one using an imagePullSecret, would
+	// otherwise report a failure on every tick.
 	kc := renewFromKubelet(r.ImageID)
 	if kc == nil {
+		if criPushed.get(r.SnapshotID) != "" {
+			logger.Warn("renewed CRI credential could not be renewed from the kubelet provider")
+			countCRIRenewal(r.ImageID, false)
+		}
 		return
 	}
 	if kc.Username != r.CredentialUsername {
 		logger.Debug("skipping credential renewal: kubelet provider answered with a different username")
 		return
 	}
+	countCRIRenewal(r.ImageID, true)
 
 	fp := fingerprint(kc)
 	if criPushed.get(r.SnapshotID) == fp {
