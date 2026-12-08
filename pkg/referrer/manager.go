@@ -62,7 +62,7 @@ func (manager *Manager) CheckReferrer(ctx context.Context, ref string, manifestD
 		referrer := newReferrer(keyChain, manager.insecure)
 		metaLayer, err := referrer.checkReferrer(ctx, ref, manifestDigest)
 		if err != nil {
-			manager.cache.Add(manifestDigest, noReferrers{})
+			manager.cacheSet(manifestDigest, noReferrers{})
 			return nil, errors.Wrap(err, "check referrer")
 		} else {
 			// FIXME: how to invalidate the LRU cache if referrers update?
