@@ -225,7 +225,7 @@ expiration aware, it will only renew tokens when they are about to expire.
 
 Each fusedev and fscache mount records which kind of provider supplied its credential, and that record survives a snapshotter restart. Other mount types do not record a source; the renewal loop does not touch them. Renewal only updates mounts whose credential came from a renewable provider. A mount that got its credential from labels or the CRI request keeps that credential, because the renewable providers may answer for the same registry with an identity that cannot read the image. Mounts recorded before this tracking existed are not renewed either.
 
-On a pull, labels and the CRI request are consulted before the credential store, so a pull that brings its own credential always uses it.
+On a pull, labels and the CRI request are consulted before the credential store, so a credential from either one takes precedence over a stored one. The CRI proxy keeps the last credential it saw for each image reference until the image is removed, so a later lookup for that reference can get an earlier pull's credential.
 
 Entries are evicted when no mount using a renewable credential for that image remains; the credential store itself does not expire entries.
 
