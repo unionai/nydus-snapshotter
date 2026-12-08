@@ -23,12 +23,18 @@ import (
 
 // startCredentialRenewal initializes the credential store and starts a
 // background goroutine that reconciles once right away, then periodically
-// renews credentials and hot-reloads running nydusd daemons.
-func startCredentialRenewal(ctx context.Context, interval time.Duration, managers []*mgr.Manager) {
+// renews credentials and hot-reloads running nydusd daemons. The returned
+// channel is closed when the goroutine exits after ctx is done.
+func startCredentialRenewal(ctx context.Context, interval time.Duration, managers []*mgr.Manager) <-chan struct{} {
 	auth.InitCredentialStore(interval)
 
 	log.G(ctx).WithField("interval", interval).Info("credential renewal initialized")
-	go credentialRenewalLoop(ctx, interval, managers)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		credentialRenewalLoop(ctx, interval, managers)
+	}()
+	return done
 }
 
 // credentialRenewalLoop is the background goroutine that reconciles and
@@ -57,7 +63,6 @@ var (
 	getStoredCredential = auth.GetStoredCredential
 	renewCredential     = auth.RenewCredential
 	renewFromKubelet    = auth.RenewFromKubelet
-	countCRIRenewal     = auth.CountCRIRenewal
 )
 
 // criPushed holds, per snapshot, a fingerprint of the last credential pushed
@@ -162,14 +167,40 @@ func reconcileCredentials(ctx context.Context, managers []*mgr.Manager) {
 
 	for _, m := range managers {
 		for _, d := range m.ListDaemons() {
-			if d.State() != types.DaemonStateRunning {
-				continue
-			}
-			renewDaemonCredentials(ctx, d, d.RafsCache.List(), round)
+			reconcileDaemon(ctx, d, d.State() == types.DaemonStateRunning, d.RafsCache.List(), round)
 		}
 	}
 
 	round.finish()
+}
+
+// reconcileDaemon renews a running daemon's mounts. A daemon being restarted
+// still serves its mounts afterwards, so they are recorded to keep their
+// metrics, fingerprints and store entries through the restart, and renewal
+// waits for a pass that finds the daemon running.
+func reconcileDaemon(ctx context.Context, d authUpdater, running bool, instances map[string]*rafs.Rafs, round *reconcileRound) {
+	if !running {
+		round.record(instances)
+		return
+	}
+	renewDaemonCredentials(ctx, d, instances, round)
+}
+
+// record marks instances as seen without renewing them.
+func (r *reconcileRound) record(instances map[string]*rafs.Rafs) {
+	for _, inst := range instances {
+		if inst.ImageID == "" {
+			continue
+		}
+		source := auth.CredentialSource(inst.CredentialSource)
+		switch {
+		case source == auth.CredentialSourceCRI:
+			r.criSeen[inst.SnapshotID] = struct{}{}
+			r.criRefs[inst.ImageID] = struct{}{}
+		case source.Renewable():
+			r.live[inst.ImageID] = struct{}{}
+		}
+	}
 }
 
 // finish drops what no mount seen in the round needs any more.
@@ -182,6 +213,7 @@ func (r *reconcileRound) finish() {
 // renewDaemonCredentials renews the credentials of one daemon's RAFS
 // instances and pushes the ones that changed.
 func renewDaemonCredentials(ctx context.Context, d authUpdater, instances map[string]*rafs.Rafs, round *reconcileRound) {
+	round.record(instances)
 	for _, r := range instances {
 		if r.ImageID == "" {
 			continue
@@ -190,8 +222,6 @@ func renewDaemonCredentials(ctx context.Context, d authUpdater, instances map[st
 		logger := log.G(ctx).WithField("ref", r.ImageID).WithField("snapshot", r.SnapshotID)
 		source := auth.CredentialSource(r.CredentialSource)
 		if source == auth.CredentialSourceCRI {
-			round.criSeen[r.SnapshotID] = struct{}{}
-			round.criRefs[r.ImageID] = struct{}{}
 			renewCRIMount(ctx, d, r)
 			continue
 		}
@@ -199,8 +229,6 @@ func renewDaemonCredentials(ctx context.Context, d authUpdater, instances map[st
 			logger.WithField("source", r.CredentialSource).Debug("skipping credential renewal for non-renewable source")
 			continue
 		}
-
-		round.live[r.ImageID] = struct{}{}
 
 		old := getStoredCredential(r.ImageID)
 		logger.Debug("renewing credential entry")
@@ -242,7 +270,7 @@ func renewCRIMount(ctx context.Context, d authUpdater, r *rafs.Rafs) {
 	if kc == nil {
 		if criPushed.get(r.SnapshotID) != "" {
 			logger.Warn("renewed CRI credential could not be renewed from the kubelet provider")
-			countCRIRenewal(r.ImageID, false)
+			auth.CountCRIRenewal(r.ImageID, false)
 		}
 		return
 	}
@@ -250,7 +278,7 @@ func renewCRIMount(ctx context.Context, d authUpdater, r *rafs.Rafs) {
 		logger.Debug("skipping credential renewal: kubelet provider answered with a different username")
 		return
 	}
-	countCRIRenewal(r.ImageID, true)
+	auth.CountCRIRenewal(r.ImageID, true)
 
 	fp := fingerprint(kc)
 	if criPushed.get(r.SnapshotID) == fp {

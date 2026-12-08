@@ -28,14 +28,19 @@ import (
 func TestStartCredentialRenewalLifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 
-	startCredentialRenewal(ctx, 30*time.Millisecond, []*mgr.Manager{})
+	done := startCredentialRenewal(ctx, 30*time.Millisecond, []*mgr.Manager{})
 
 	// Let it tick a few times without error.
 	time.Sleep(100 * time.Millisecond)
 
 	cancel()
-	// Give goroutine time to observe cancellation.
-	time.Sleep(60 * time.Millisecond)
+	// Wait for the goroutine to exit, so no late pass can prune state that
+	// later tests set up.
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("renewal goroutine did not stop after cancellation")
+	}
 }
 
 type pushedAuth struct {
@@ -351,6 +356,34 @@ func TestRenewCRIMountMetrics(t *testing.T) {
 		assert.Empty(t, renewalCounts(t, ref))
 	})
 
+	t.Run("no answer after a failed push is not a failure", func(t *testing.T) {
+		const ref = "registry.example.com/team/app:cri-push-failed"
+		stubRenewal(t, nil, nil)
+		current := sameUser
+		renewFromKubelet = func(string) *auth.PassKeyChain { return current }
+		instances := map[string]*rafs.Rafs{"snap-cri": criMount("snap-cri", ref)}
+
+		renewDaemonCredentials(t.Context(), &failingDaemon{failures: 1}, instances, newReconcileRound())
+		current = nil
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, instances, newReconcileRound())
+
+		assert.Equal(t, map[string]float64{"success": 1}, renewalCounts(t, ref))
+	})
+
+	t.Run("a different username after a renewal is not a failure", func(t *testing.T) {
+		const ref = "registry.example.com/team/app:cri-user-changed"
+		stubRenewal(t, nil, nil)
+		current := sameUser
+		renewFromKubelet = func(string) *auth.PassKeyChain { return current }
+		instances := map[string]*rafs.Rafs{"snap-cri": criMount("snap-cri", ref)}
+
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, instances, newReconcileRound())
+		current = &auth.PassKeyChain{Username: "fake-someone-else", Password: "fake-token"}
+		renewDaemonCredentials(t.Context(), &fakeDaemon{}, instances, newReconcileRound())
+
+		assert.Equal(t, map[string]float64{"success": 1}, renewalCounts(t, ref))
+	})
+
 	t.Run("no answer after a renewal counts as failure", func(t *testing.T) {
 		const ref = "registry.example.com/team/app:cri-going-stale"
 		stubRenewal(t, nil, nil)
@@ -401,4 +434,34 @@ func TestRenewalMetricsFollowLastMount(t *testing.T) {
 
 	tick()
 	assert.Empty(t, renewalCounts(t, ref), "deleted with the last mount")
+}
+
+// A pass that finds the daemon restarting keeps its mounts' series and
+// fingerprints without renewing them, so a miss after the restart still
+// counts as a failure.
+func TestReconcileKeepsMountsOfRestartingDaemon(t *testing.T) {
+	const ref = "registry.example.com/team/app:daemon-restarting"
+	t.Cleanup(func() { auth.PruneRenewalMetrics(map[string]struct{}{}) })
+	stubRenewal(t, nil, nil)
+	calls := stubKubelet(t, &auth.PassKeyChain{Username: "fake-kubelet-user", Password: "fake-token"})
+	instances := map[string]*rafs.Rafs{"snap-cri": criMount("snap-cri", ref)}
+	pass := func(d *fakeDaemon, running bool) {
+		round := newReconcileRound()
+		reconcileDaemon(t.Context(), d, running, instances, round)
+		round.finish()
+	}
+
+	pass(&fakeDaemon{}, true)
+	require.Equal(t, map[string]float64{"success": 1}, renewalCounts(t, ref))
+
+	restarting := &fakeDaemon{}
+	pass(restarting, false)
+	assert.Empty(t, restarting.pushed, "nothing is pushed to a daemon that is not running")
+	assert.Equal(t, 1, *calls, "no provider is asked for a daemon that is not running")
+	assert.Equal(t, map[string]float64{"success": 1}, renewalCounts(t, ref), "series kept through the restart")
+	assert.NotEmpty(t, criPushed.get("snap-cri"), "fingerprint kept through the restart")
+
+	renewFromKubelet = func(string) *auth.PassKeyChain { return nil }
+	pass(&fakeDaemon{}, true)
+	assert.Equal(t, map[string]float64{"success": 1, "failure": 1}, renewalCounts(t, ref))
 }
