@@ -451,11 +451,19 @@ func TestGetRegistryKeyChainFromProviders(t *testing.T) {
 		wantStored   bool
 	}{
 		{
-			name:         "serves from store when cached",
+			name:         "serves from store before renewable providers",
+			storeEnabled: true,
+			cached:       &PassKeyChain{Username: "cached", Password: "cached-pass"},
+			providers:    []AuthProvider{&mockProvider{creds: &PassKeyChain{Username: "fresh", Password: "fresh"}}},
+			wantUser:     "cached",
+			wantStored:   true,
+		},
+		{
+			name:         "non-renewable provider wins over store",
 			storeEnabled: true,
 			cached:       &PassKeyChain{Username: "cached", Password: "cached-pass"},
 			providers:    []AuthProvider{&mockNonRenewableProvider{creds: &PassKeyChain{Username: "fresh", Password: "fresh"}}},
-			wantUser:     "cached",
+			wantUser:     "fresh",
 			wantStored:   true,
 		},
 		{

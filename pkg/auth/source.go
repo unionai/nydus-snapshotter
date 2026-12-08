@@ -44,7 +44,7 @@ func sourceOf(p AuthProvider) CredentialSource {
 	if p == nil {
 		return CredentialSourceNone
 	}
-	if rp, ok := p.(RenewableProvider); ok && rp.CanRenew() {
+	if isRenewable(p) {
 		return CredentialSourceRenewable
 	}
 	switch p.(type) {
@@ -55,4 +55,9 @@ func sourceOf(p AuthProvider) CredentialSource {
 	default:
 		return CredentialSourceOther
 	}
+}
+
+func isRenewable(p AuthProvider) bool {
+	rp, ok := p.(RenewableProvider)
+	return ok && rp.CanRenew()
 }

@@ -48,7 +48,7 @@ func TestGetRegistryKeyChainReportsSource(t *testing.T) {
 		wantSource CredentialSource
 	}{
 		{
-			name:       "labels win over everything after the store",
+			name:       "labels win over cri and renewable providers",
 			labels:     fakeLabels,
 			cri:        true,
 			providers:  []AuthProvider{NewLabelsProvider(), NewCRIProvider(), renewable},
@@ -69,8 +69,23 @@ func TestGetRegistryKeyChainReportsSource(t *testing.T) {
 			wantSource: CredentialSourceRenewable,
 		},
 		{
-			name:       "renewal store hit",
+			name:       "cri wins over a renewal store entry",
 			cri:        true,
+			cached:     true,
+			providers:  []AuthProvider{NewLabelsProvider(), NewCRIProvider(), renewable},
+			wantUser:   "fake-cri-user",
+			wantSource: CredentialSourceCRI,
+		},
+		{
+			name:       "labels win over a renewal store entry",
+			labels:     fakeLabels,
+			cached:     true,
+			providers:  []AuthProvider{NewLabelsProvider(), NewCRIProvider(), renewable},
+			wantUser:   "fake-label-user",
+			wantSource: CredentialSourceLabels,
+		},
+		{
+			name:       "renewal store hit without cri or labels",
 			cached:     true,
 			providers:  []AuthProvider{NewLabelsProvider(), NewCRIProvider(), renewable},
 			wantUser:   "fake-cached-user",

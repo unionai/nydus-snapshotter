@@ -83,12 +83,16 @@ var buildProviders = func() []AuthProvider {
 
 // GetRegistryKeyChain retrieves image pull credentials from the first provider
 // that returns a result, checked in priority order:
-// 1. credential renewal store (if enabled)
-// 2. username and secrets labels
-// 3. cri request
+// 1. username and secrets labels
+// 2. cri request
+// 3. credential renewal store (if enabled)
 // 4. docker config
 // 5. kubelet credential helpers
 // 6. k8s docker config secret
+//
+// The store sits behind labels and CRI because it only holds what the
+// renewable providers returned. A pull that brings its own credential must
+// get that one, not whatever another pull of the same ref was given.
 //
 // When a renewable provider returns credentials and the renewal store is
 // enabled, the credentials are cached for periodic renewal.
@@ -104,22 +108,39 @@ func GetRegistryKeyChainWithSource(ref string, labels map[string]string) (*PassK
 }
 
 // getRegistryKeyChainFromProviders is the testable core of GetRegistryKeyChain.
+// The renewal store is consulted just before the first renewable provider.
 func getRegistryKeyChainFromProviders(ref string, labels map[string]string, providers []AuthProvider) (*PassKeyChain, CredentialSource) {
 	logger := log.L.WithField("ref", ref)
 
 	authReq := &AuthRequest{Ref: ref, Labels: labels}
-	// Serve from the renewal store if available.
+	if renewalStore != nil {
+		// Request credentials valid until the next renewal tick.
+		authReq.ValidUntil = time.Now().Add(renewalStore.renewInterval)
+	}
+
+	split := len(providers)
+	for i, p := range providers {
+		if isRenewable(p) {
+			split = i
+			break
+		}
+	}
+
+	kc, provider, headErr := fetchFromProviders(authReq, providers[:split])
+	if kc != nil {
+		return kc, sourceOf(provider)
+	}
+
 	if renewalStore != nil {
 		if kc := renewalStore.Get(ref); kc != nil {
 			logger.Debug("serving credentials from renewal store")
 			// Only renewable providers fill the store.
 			return kc, CredentialSourceRenewable
 		}
-		// If not available, request credentials valid until the next renewal tick.
-		authReq.ValidUntil = time.Now().Add(renewalStore.renewInterval)
 	}
-	kc, provider, err := fetchFromProviders(authReq, providers)
-	if err != nil {
+
+	kc, provider, tailErr := fetchFromProviders(authReq, providers[split:])
+	if err := stderrors.Join(headErr, tailErr); kc == nil && err != nil {
 		// On the pull path a miss is a real problem: the image is being
 		// fetched right now and no provider could authenticate it.
 		logger.WithError(err).Warn("Could not get registry credentials.")
@@ -146,10 +167,8 @@ func fetchFromProviders(req *AuthRequest, providers []AuthProvider) (*PassKeyCha
 		if kc != nil {
 			logger.Infof("Got credentials from provider %s", provider)
 			// Cache in the renewal store when the provider supports renewal.
-			if renewalStore != nil {
-				if rp, ok := provider.(RenewableProvider); ok && rp.CanRenew() {
-					renewalStore.Add(req.Ref, kc)
-				}
+			if renewalStore != nil && isRenewable(provider) {
+				renewalStore.Add(req.Ref, kc)
 			}
 			return kc, provider, nil
 		}
