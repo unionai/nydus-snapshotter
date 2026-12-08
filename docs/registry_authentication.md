@@ -220,7 +220,7 @@ For providers that issue short-lived tokens (such as the kubelet credential prov
 
 When enabled, a background goroutine periodically reconciles the set of active RAFS instances against an in-memory credential store, renewing credentials for images currently in use and evicting entries for images that are no longer mounted. On each renewal tick the goroutine re-queries the renewable providers (Docker config, kubelet credential providers, Kubernetes secrets) in priority order.
 
-Only providers that support renewal participate: Docker config, kubelet credential providers, and Kubernetes secret-based providers. CRI-based and label-based credentials are not renewed. The kubelet provider being
+Only providers that support renewal participate: Docker config, kubelet credential providers, and Kubernetes secret-based providers. Label-based credentials are not renewed, and CRI-based credentials are renewed only as described below. The kubelet provider being
 expiration aware, it will only renew tokens when they are about to expire.
 
 Each fusedev and fscache mount records which kind of provider supplied its credential, and that record survives a snapshotter restart. Other mount types do not record a source; the renewal loop does not touch them. Renewal updates mounts whose credential came from a renewable provider. A mount that got its credential from labels keeps that credential, because the renewable providers may answer for the same registry with an identity that cannot read the image. Mounts recorded before this tracking existed are not renewed either.
