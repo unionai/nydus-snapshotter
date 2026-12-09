@@ -204,7 +204,8 @@ func TestMountRefusesRafsOfLiveSkippedDaemon(t *testing.T) {
 			// the socket.
 			notDir := filepath.Join(t.TempDir(), "file")
 			require.NoError(t, os.WriteFile(notDir, nil, 0644))
-			racache.RafsGlobalCache.Get(unservedSnapshotID).SetMountpoint(filepath.Join(notDir, "mnt"))
+			mountpoint := filepath.Join(notDir, "mnt")
+			racache.RafsGlobalCache.Get(unservedSnapshotID).SetMountpoint(mountpoint)
 
 			hook := logtest.NewLocal(log.L.Logger)
 			t.Cleanup(hook.Reset)
@@ -213,7 +214,7 @@ func TestMountRefusesRafsOfLiveSkippedDaemon(t *testing.T) {
 
 			require.ErrorContains(t, err, f.d.ID())
 			require.ErrorContains(t, err, "does not manage")
-			requireRefusalLogged(t, hook, f.d.ID())
+			requireRefusalLogged(t, hook, f.d.ID(), mountpoint)
 			require.FileExists(t, f.d.GetAPISock())
 			require.NotNil(t, racache.RafsGlobalCache.Get(unservedSnapshotID))
 
@@ -240,7 +241,7 @@ func TestMountRefusesRafsWhoseMountStillAnswers(t *testing.T) {
 	err := f.mount()
 
 	require.ErrorContains(t, err, "still mounted at /proc")
-	requireRefusalLogged(t, hook, f.d.ID())
+	requireRefusalLogged(t, hook, f.d.ID(), "/proc")
 	require.ErrorContains(t, err, f.d.ID())
 	instance := racache.RafsGlobalCache.Get(unservedSnapshotID)
 	require.NotNil(t, instance)
@@ -252,8 +253,8 @@ func TestMountRefusesRafsWhoseMountStillAnswers(t *testing.T) {
 }
 
 // requireRefusalLogged checks that one Mount attempt logged its refusal once,
-// at Warn, naming the snapshot and daemon.
-func requireRefusalLogged(t *testing.T, hook *logtest.Hook, daemonID string) {
+// at Warn, naming the snapshot, daemon and mountpoint.
+func requireRefusalLogged(t *testing.T, hook *logtest.Hook, daemonID, mountpoint string) {
 	t.Helper()
 	var refusals []*logrus.Entry
 	for _, e := range hook.AllEntries() {
@@ -264,7 +265,7 @@ func requireRefusalLogged(t *testing.T, hook *logtest.Hook, daemonID string) {
 	require.Len(t, refusals, 1)
 	require.Equal(t, unservedSnapshotID, refusals[0].Data["snapshot"])
 	require.Equal(t, daemonID, refusals[0].Data["daemon"])
-	require.Contains(t, refusals[0].Data, "mountpoint")
+	require.Equal(t, mountpoint, refusals[0].Data["mountpoint"])
 	require.Error(t, refusals[0].Data[logrus.ErrorKey].(error))
 }
 
