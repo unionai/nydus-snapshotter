@@ -21,6 +21,9 @@ import (
 	"time"
 
 	snpkg "github.com/containerd/containerd/v2/pkg/snapshotters"
+	"github.com/containerd/log"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
 
 	"github.com/containerd/nydus-snapshotter/config"
@@ -203,10 +206,14 @@ func TestMountRefusesRafsOfLiveSkippedDaemon(t *testing.T) {
 			require.NoError(t, os.WriteFile(notDir, nil, 0644))
 			racache.RafsGlobalCache.Get(unservedSnapshotID).SetMountpoint(filepath.Join(notDir, "mnt"))
 
+			hook := logtest.NewLocal(log.L.Logger)
+			t.Cleanup(hook.Reset)
+
 			err := f.mount()
 
 			require.ErrorContains(t, err, f.d.ID())
 			require.ErrorContains(t, err, "does not manage")
+			requireRefusalLogged(t, hook, f.d.ID())
 			require.FileExists(t, f.d.GetAPISock())
 			require.NotNil(t, racache.RafsGlobalCache.Get(unservedSnapshotID))
 
@@ -227,9 +234,13 @@ func TestMountRefusesRafsWhoseMountStillAnswers(t *testing.T) {
 	f := newUnservedFixture(t, func(string) {})
 	racache.RafsGlobalCache.Get(unservedSnapshotID).SetMountpoint("/proc")
 
+	hook := logtest.NewLocal(log.L.Logger)
+	t.Cleanup(hook.Reset)
+
 	err := f.mount()
 
 	require.ErrorContains(t, err, "still mounted at /proc")
+	requireRefusalLogged(t, hook, f.d.ID())
 	require.ErrorContains(t, err, f.d.ID())
 	instance := racache.RafsGlobalCache.Get(unservedSnapshotID)
 	require.NotNil(t, instance)
@@ -238,6 +249,23 @@ func TestMountRefusesRafsWhoseMountStillAnswers(t *testing.T) {
 	daemonIDs, snapshotIDs := f.stored(t)
 	require.Equal(t, []string{f.d.ID()}, daemonIDs)
 	require.Equal(t, []string{unservedSnapshotID}, snapshotIDs)
+}
+
+// requireRefusalLogged checks that one Mount attempt logged its refusal once,
+// at Warn, naming the snapshot and daemon.
+func requireRefusalLogged(t *testing.T, hook *logtest.Hook, daemonID string) {
+	t.Helper()
+	var refusals []*logrus.Entry
+	for _, e := range hook.AllEntries() {
+		if e.Level == logrus.WarnLevel && strings.Contains(e.Message, "refusing to mount") {
+			refusals = append(refusals, e)
+		}
+	}
+	require.Len(t, refusals, 1)
+	require.Equal(t, unservedSnapshotID, refusals[0].Data["snapshot"])
+	require.Equal(t, daemonID, refusals[0].Data["daemon"])
+	require.Contains(t, refusals[0].Data, "mountpoint")
+	require.Error(t, refusals[0].Data[logrus.ErrorKey].(error))
 }
 
 // mountedAt reports whether mountinfo lists a mount at path, independently of

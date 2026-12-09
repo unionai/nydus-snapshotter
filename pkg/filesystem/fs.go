@@ -405,6 +405,13 @@ func (fs *Filesystem) Mount(ctx context.Context, snapshotID string, labels map[s
 		// Recovery skips a daemon whose configuration cannot be loaded but still
 		// caches its RAFS instances, so no managed daemon serves this one.
 		if err := fs.retireUnservedRafs(ctx, rafs); err != nil {
+			// The error reaches kubelet only through CRI; log it so the
+			// refusal also shows on the node.
+			log.L.WithError(err).WithFields(log.Fields{
+				"snapshot":   rafs.SnapshotID,
+				"daemon":     rafs.DaemonID,
+				"mountpoint": rafs.GetMountpoint(),
+			}).Warn("refusing to mount a snapshot whose RAFS instance belongs to a daemon the snapshotter does not manage")
 			return err
 		}
 		rafs = nil
